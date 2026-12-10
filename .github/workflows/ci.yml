@@ -73,7 +73,8 @@ jobs:
           "Version_Number=$sdk.0" >> $env:GITHUB_ENV
 
       # libclang for bindgen. The runner image has LLVM; if a new image drops it, a
-      # pinned one is installed.
+      # pinned one is installed. Only 17, or 19 and later, make good bindings: 18 breaks
+      # the ARM64 ones (ARCHITECTURE.md, section 8), so any other version stops here.
       - name: LLVM
         shell: pwsh
         run: |
@@ -81,7 +82,13 @@ jobs:
           if (-not (Test-Path "$bin\libclang.dll")) {
             choco install llvm --version 19.1.7 -y --no-progress
           }
-          & "$bin\clang.exe" --version
+          $version = (& "$bin\clang.exe" --version) -join "`n"
+          $version
+          if (-not ($version -match 'clang version (\d+)\.')) { throw "no clang version found" }
+          $major = [int]$Matches[1]
+          if ($major -ne 17 -and $major -lt 19) {
+            throw "LLVM $major is outside the supported range: 17, or 19 and later"
+          }
           "LIBCLANG_PATH=$bin" >> $env:GITHUB_ENV
 
       - run: cargo build --workspace --locked
