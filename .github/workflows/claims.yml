@@ -1,0 +1,51 @@
+name: Claims
+
+# "/take" and "/drop" on issues, pull requests that say "Fixes #N", and this repository's
+# issues on the organisation's project board. The bot is in prostir-app/prostir
+# (.github/workflows/claims.yml, logic in .github/scripts/claims); this file only hands
+# it this repository's events. The rules are in prostir's CONTRIBUTING.md, "Taking an
+# issue". The board's built-in auto-add watches only prostir, so here the bot puts each
+# new issue on the board itself, and its daily pass adds any open issue that is missing.
+on:
+  issue_comment:
+    types: [created]
+  # A label, an assignee, closing or reopening can move an issue to another column.
+  issues:
+    types: [opened, reopened, closed, assigned, unassigned, labeled, unlabeled]
+  # pull_request_target runs this file as it is on the base branch, with a token that can
+  # write, also for pull requests from forks. That is safe only because nothing from the
+  # pull request is checked out or run: the bot reads its body as text, nothing more.
+  pull_request_target:
+    types: [opened, edited, reopened, closed]
+  # A different minute from prostir's and the other repositories' daily passes, so that
+  # they do not write to the shared board at the same time. GitHub's cron is UTC only:
+  # 09:20 in Kyiv in winter (UTC+2), 10:20 in summer. Off the full hour, when GitHub
+  # delays scheduled runs.
+  schedule:
+    - cron: "20 7 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only log what the daily pass would change
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  claims:
+    # What the bot's two jobs need together: GitHub refuses a called job that asks for
+    # more than its caller gives. pull-requests: write is only for the one note on a pull
+    # request about issues it did not claim. Comments without a command and comments by
+    # bots end in the called workflow, before a runner starts.
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    uses: prostir-app/prostir/.github/workflows/claims.yml@796600fcb673218e84f28e7cba588c28ecdb2174 # dev/0.2.0 after #675
+    with:
+      # False on a scheduled run, which therefore changes things.
+      dry_run: ${{ inputs.dry_run == true }}
+    secrets:
+      # Projects read and write on the organisation; an organisation secret.
+      PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
