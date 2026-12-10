@@ -100,6 +100,9 @@ pub fn structure_size<T>(index: _IDDSTRUCTENUM::Type) -> Option<wdk_sys::ULONG> 
 
 /// What [`call_iddcx!`] gives for a function that Windows' IddCx does not have.
 /// Functions that return an `HRESULT` get the same bits, which are a failure there too.
+/// It must not reach the program as it is: INTERFACE.md, section 10, reads
+/// `STATUS_NOT_SUPPORTED` as "a flag or a feature not offered", so the IOCTL dispatch
+/// maps it before it completes a call.
 pub const MISSING: wdk_sys::NTSTATUS = wdk_sys::STATUS_NOT_SUPPORTED;
 
 /// Calls an IddCx function by name, the way IddCx.h's inline function of that name

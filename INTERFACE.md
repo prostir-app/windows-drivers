@@ -527,7 +527,8 @@ The program draws it from `Cursor` events and shapes.
   into the frames) is To check on a real PC.
 - `CURSOR_ALPHA` pixels are 32-bit BGRA with alpha. `CURSOR_MASKED_COLOR` pixels are
   32-bit BGRA whose alpha byte is a mask (section 3, constants). The driver converts
-  IddCx's shape types to these two numbers.
+  IddCx's shape types to these two numbers: it maps each type by its name and does not
+  copy IddCx's numbers.
 
 ## 9. Limits
 

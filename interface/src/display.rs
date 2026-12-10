@@ -111,6 +111,9 @@ pub const GONE_FAILED: u32 = 1;
 /// [`Event::Gone`]: the handle's session left the console.
 pub const GONE_SESSION: u32 = 2;
 
+// The cursor kinds are the interface's own numbers, not IddCx's: the driver maps each
+// IddCx shape type to one of them by name (INTERFACE.md, section 8).
+
 /// [`CursorShapeReply::kind`]: 32-bit BGRA with alpha.
 pub const CURSOR_ALPHA: u32 = 1;
 /// [`CursorShapeReply::kind`]: 32-bit BGRA whose alpha byte is a mask: 0 replaces the

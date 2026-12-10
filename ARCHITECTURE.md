@@ -296,8 +296,9 @@ ownership, texture names, limits. How the code keeps it:
   `Idd`, so it is tested on any OS.
 - **Input.** Every request goes through the interface crate's decode (lengths against
   the buffer, the size field) and its `validate()`, one per structure (each value's
-  range, every name byte, unknown flags), then `core`'s checks against its state. Nothing is read from a buffer before its length
-  is checked, and nothing is allocated from a length the program sent.
+  range, every name byte, unknown flags), then `core`'s checks against its state.
+  Nothing is read from a buffer before its length is checked, and nothing is allocated
+  from a length the program sent.
 - **No panic across FFI.** Code reachable from a callback or a frame thread never
   panics: no `unwrap`, `expect`, unchecked indexing or overflowing arithmetic. Errors
   become an `NTSTATUS`. A missing IddCx function returns `STATUS_NOT_SUPPORTED`.
@@ -378,3 +379,7 @@ depends on it is merged.
     (prostir-app/prostir#471).
 17. Whether `IddMinimumVersionRequired = 9` lets the driver, built against the 1.10
     headers, load on 22H2's IddCx 1.9.
+18. Whether Windows offers the common modes whose vertical front porch is over 63
+    lines, such as 1440p at 120 and 144 Hz and 1080p at 165 Hz: their EDID describes
+    them only in DisplayID, and the base block's detailed timing is 1080p at 60 Hz
+    (#3).
