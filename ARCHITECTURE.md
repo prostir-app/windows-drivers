@@ -79,7 +79,11 @@ call (To check on a real PC: O4).
 
 All of the driver runs in a UMDF driver host (`WUDFHost.exe`) as LocalService. WDF and
 IddCx call it on their own threads; the driver adds one thread per monitor with a swap
-chain. Every callback is `extern "system"`.
+chain. Every callback is `extern "C"`, the ABI of the function pointer types bindgen
+makes from the WDK's headers, since Rust does not convert an `extern "system"`
+function to an `extern "C"` pointer. On x64 and ARM64 the two are the same calling
+convention (`__stdcall` exists only on 32-bit x86). `DriverEntry`, exported by name, is
+`extern "system"`.
 
 | Callback | Thread | Does | May block |
 |---|---|---|---|
@@ -88,7 +92,7 @@ chain. Every callback is `extern "system"`.
 | `EvtIddCxAdapterInitFinished` | IddCx | Marks the adapter started; after a restart, makes the open handles' monitors again. | No. |
 | `EvtDeviceD0Exit` | WDF power | Marks the adapter stopped. | No. |
 | `EvtIddCxDeviceIoControl` | IddCx's queue | Validates and runs a call, or parks a `WAIT_EVENT`. | No: it completes or parks the request and returns. Whether IddCx calls it in parallel is To check (O4). |
-| `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given: the detailed timing, or for a mode over 4095 pixels the DisplayID block. | No; it needs no lock. |
+| `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given: the detailed timing, or for a mode the detailed timing cannot hold the DisplayID block. | No; it needs no lock. |
 | `EvtIddCxMonitorGetDefaultDescriptionModes` | IddCx | None: every monitor has an EDID. | No. |
 | `EvtIddCxMonitorQueryTargetModes` | IddCx | The monitor's one mode, copied from its WDF context. | Only on the monitor's own mode lock, held for the copy. |
 | `EvtIddCxAdapterCommitModes` | IddCx | Accepts. | No. |
@@ -137,8 +141,9 @@ never panics (section 9).
 - The pixel clock is rounded down to the EDID's 10 kHz step, and the mode given to IddCx
   (`QueryTargetModes`) is made from the same timing, so Windows and the EDID agree on the
   refresh rate.
-- A mode a detailed timing cannot hold (over 4095 pixels, or a pixel clock over
-  655.35 MHz) goes into a DisplayID 1.3 extension block; the base block then keeps
+- A mode a detailed timing cannot hold (over 4095 pixels, a pixel clock over
+  655.35 MHz, or a vertical front porch over 63 lines, as at 2560 x 1440 and 144 Hz)
+  goes into a DisplayID 1.3 extension block; the base block then keeps
   1920 x 1080 at 60 Hz for readers without DisplayID.
 - Golden tests pin the whole 128-byte and 256-byte EDIDs for a few modes, byte for byte.
 
@@ -289,9 +294,9 @@ ownership, texture names, limits. How the code keeps it:
   by its id: LocalService cannot open a user's process.
 - **Session gate.** In `core`, with the token's answers and the console session behind
   `Idd`, so it is tested on any OS.
-- **Input.** Every request goes through one `validate()` per structure in `core`, after
-  the interface crate's decode: lengths against the buffer, the size field, each value's
-  range, every name byte, unknown flags. Nothing is read from a buffer before its length
+- **Input.** Every request goes through the interface crate's decode (lengths against
+  the buffer, the size field) and its `validate()`, one per structure (each value's
+  range, every name byte, unknown flags), then `core`'s checks against its state. Nothing is read from a buffer before its length
   is checked, and nothing is allocated from a length the program sent.
 - **No panic across FFI.** Code reachable from a callback or a frame thread never
   panics: no `unwrap`, `expect`, unchecked indexing or overflowing arithmetic. Errors
