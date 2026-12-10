@@ -119,7 +119,7 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
         return status;
     }
 
-    // TODO(#470): start the adapter in EvtDeviceD0Entry (`IddCxAdapterInitAsync`, with
+    // TODO(#3): start the adapter in EvtDeviceD0Entry (`IddCxAdapterInitAsync`, with
     // `MAX_MONITORS` as `MaxMonitorsSupported`) and keep the monitor table in the
     // device's context.
     // SAFETY: `device` was made with `init` set up by `IddCxDeviceInitConfig`.

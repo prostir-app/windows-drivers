@@ -21,12 +21,12 @@ pub(crate) extern "C" fn device_io_control(
 ) {
     let (status, written) = match code {
         interface::IOCTL_VERSION => version(request),
-        // TODO(#470): monitors, owned by the calling handle.
+        // TODO(#3): monitors, owned by the calling handle.
         interface::IOCTL_ADD
         | interface::IOCTL_UPDATE_MODE
         | interface::IOCTL_REMOVE
         | interface::IOCTL_SET_RENDER_ADAPTER => (STATUS_NOT_IMPLEMENTED, 0),
-        // TODO(#472): events kept pending until there is one; cursor shapes.
+        // TODO(#4): events kept pending until there is one; cursor shapes.
         interface::IOCTL_WAIT_EVENT | interface::IOCTL_CURSOR_SHAPE => (STATUS_NOT_IMPLEMENTED, 0),
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
     };
@@ -53,7 +53,7 @@ fn version(request: WDFREQUEST) -> (NTSTATUS, usize) {
         ],
         iddcx_version: iddcx_version(),
         max_monitors: crate::MAX_MONITORS,
-        // TODO(#472): FEATURE_HARDWARE_CURSOR and FEATURE_FRAMES once they work.
+        // TODO(#4): FEATURE_HARDWARE_CURSOR and FEATURE_FRAMES once they work.
         features: 0,
     };
     let mut buffer: PVOID = core::ptr::null_mut();

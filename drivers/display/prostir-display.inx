@@ -3,7 +3,7 @@
 ;
 ; The source of the driver's INF: packaging (stampinf, then inf2cat) fills in
 ; DriverVer, $ARCH$ and $UMDFVERSION$. Packaging is not part of the build yet; the
-; next step of prostir-app/prostir#470 adds it and checks this file with infverif.
+; next step of #3 adds it and checks this file with infverif.
 ;
 
 [Version]
