@@ -1,0 +1,127 @@
+//! Loading the driver and making its device.
+
+use prostir_driver_interface::display::INTERFACE_GUID;
+use wdk_sys::{
+    _WDF_FILEOBJECT_CLASS, _WDF_TRI_STATE, GUID, NT_SUCCESS, NTSTATUS, PCUNICODE_STRING,
+    PDRIVER_OBJECT, PWDFDEVICE_INIT, STATUS_NOT_SUPPORTED, ULONG, WDF_DRIVER_CONFIG,
+    WDF_FILEOBJECT_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES, WDFDEVICE, WDFDRIVER,
+    call_unsafe_wdf_function_binding,
+};
+
+use crate::callbacks;
+use crate::iddcx::{self, _IDDSTRUCTENUM, IDD_CX_CLIENT_CONFIG, call_iddcx};
+use crate::ioctl;
+
+/// The driver's entry point, which WDF's stub calls when the driver host loads it.
+///
+/// # Safety
+///
+/// Called by WDF only, with its own valid arguments.
+#[unsafe(export_name = "DriverEntry")]
+pub unsafe extern "system" fn driver_entry(
+    driver: PDRIVER_OBJECT,
+    registry_path: PCUNICODE_STRING,
+) -> NTSTATUS {
+    let mut config = WDF_DRIVER_CONFIG {
+        Size: size_of::<WDF_DRIVER_CONFIG>() as ULONG,
+        EvtDriverDeviceAdd: Some(device_add),
+        ..WDF_DRIVER_CONFIG::default()
+    };
+    // SAFETY: `driver` and `registry_path` come from WDF as they are; no attributes and
+    // no handle wanted back are allowed.
+    unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfDriverCreate,
+            driver,
+            registry_path,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &mut config,
+            WDF_NO_HANDLE.cast::<WDFDRIVER>(),
+        )
+    }
+}
+
+/// Makes the device: WDF's device, set up for IddCx, with the control interface.
+extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTATUS {
+    // A handle's monitors go when the handle closes: when the program exits or crashes,
+    // Windows closes its handles and WDF calls `file_cleanup`.
+    let mut files = WDF_FILEOBJECT_CONFIG {
+        Size: size_of::<WDF_FILEOBJECT_CONFIG>() as ULONG,
+        EvtDeviceFileCreate: None,
+        EvtFileClose: None,
+        EvtFileCleanup: Some(callbacks::file_cleanup),
+        AutoForwardCleanupClose: _WDF_TRI_STATE::WdfUseDefault,
+        FileObjectClass: _WDF_FILEOBJECT_CLASS::WdfFileObjectWdfCannotUseFsContexts,
+    };
+    // SAFETY: `init` comes from WDF, before the device is made.
+    unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfDeviceInitSetFileObjectConfig,
+            init,
+            &mut files,
+            WDF_NO_OBJECT_ATTRIBUTES,
+        );
+    }
+
+    let Some(size) =
+        iddcx::structure_size::<IDD_CX_CLIENT_CONFIG>(_IDDSTRUCTENUM::INDEX_IDD_CX_CLIENT_CONFIG)
+    else {
+        return STATUS_NOT_SUPPORTED;
+    };
+    let config = IDD_CX_CLIENT_CONFIG {
+        Size: size,
+        EvtIddCxDeviceIoControl: Some(ioctl::device_io_control),
+        EvtIddCxAdapterInitFinished: Some(callbacks::adapter_init_finished),
+        EvtIddCxParseMonitorDescription: Some(callbacks::parse_monitor_description),
+        EvtIddCxMonitorGetDefaultDescriptionModes: Some(callbacks::monitor_default_modes),
+        EvtIddCxMonitorQueryTargetModes: Some(callbacks::monitor_query_target_modes),
+        EvtIddCxAdapterCommitModes: Some(callbacks::adapter_commit_modes),
+        EvtIddCxMonitorAssignSwapChain: Some(callbacks::monitor_assign_swap_chain),
+        EvtIddCxMonitorUnassignSwapChain: Some(callbacks::monitor_unassign_swap_chain),
+        ..IDD_CX_CLIENT_CONFIG::default()
+    };
+    // SAFETY: `init` comes from WDF, before the device is made; `config` is complete.
+    let status = unsafe { call_iddcx!(IddCxDeviceInitConfig, init, &config) };
+    if !NT_SUCCESS(status) {
+        return status;
+    }
+
+    let mut device: WDFDEVICE = WDF_NO_HANDLE.cast();
+    // SAFETY: `init` is still WDF's, and set up above; `device` receives the device.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfDeviceCreate,
+            &mut init,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &mut device,
+        )
+    };
+    if !NT_SUCCESS(status) {
+        return status;
+    }
+
+    let guid = GUID {
+        Data1: INTERFACE_GUID.data1,
+        Data2: INTERFACE_GUID.data2,
+        Data3: INTERFACE_GUID.data3,
+        Data4: INTERFACE_GUID.data4,
+    };
+    // SAFETY: `device` was just made; no reference string.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfDeviceCreateDeviceInterface,
+            device,
+            &guid,
+            core::ptr::null(),
+        )
+    };
+    if !NT_SUCCESS(status) {
+        return status;
+    }
+
+    // TODO(#3): start the adapter in EvtDeviceD0Entry (`IddCxAdapterInitAsync`, with
+    // `MAX_MONITORS` as `MaxMonitorsSupported`) and keep the monitor table in the
+    // device's context.
+    // SAFETY: `device` was made with `init` set up by `IddCxDeviceInitConfig`.
+    unsafe { call_iddcx!(IddCxDeviceInitialize, device) }
+}

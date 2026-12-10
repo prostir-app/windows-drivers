@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+# One crate per driver under `drivers/`, each with its own crates beside it; the
+# interface the Prostir program shares with the drivers in `interface/`.
+members = ["interface", "drivers/display", "drivers/display/edid"]
+# `cargo test` with no flags: the crates that build on any OS. The drivers build only
+# on Windows with the WDK (`cargo build --workspace`, see README.md).
+default-members = ["interface", "drivers/display/edid"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Prostir contributors"]
+repository = "https://github.com/prostir-app/windows-drivers"
+# The oldest Rust `windows-drivers-rs` builds with.
+rust-version = "1.91"
+
+[workspace.dependencies]
+prostir-driver-interface = { path = "interface" }
+prostir-display-edid = { path = "drivers/display/edid" }
+# windows-drivers-rs (Microsoft). `wdk-build` and `wdk-sys` are released together;
+# exactly one `wdk-build` may be in the build. `bindgen` is the one `wdk-build` uses,
+# so its `BuilderExt` applies to our own IddCx bindings.
+wdk-build = "0.6.0"
+wdk-sys = "0.5.2"
+bindgen = "0.73.2"
+
+# A panic in a driver ends the driver host; there is nothing to unwind into.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
