@@ -42,6 +42,7 @@ pub unsafe extern "system" fn driver_entry(
 }
 
 /// Makes the device: WDF's device, set up for IddCx, with the control interface.
+/// `extern "C"` like every callback (see `callbacks.rs`).
 extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTATUS {
     // A handle's monitors go when the handle closes: when the program exits or crashes,
     // Windows closes its handles and WDF calls `file_cleanup`.
