@@ -62,12 +62,12 @@ the drivers share with the program.
 |---|---|---|
 | The adapter: started or not, its `IDDCX_ADAPTER`, its LUID | `core::Table`, in the WDF device context | `EvtDeviceD0Entry`, `EvtIddCxAdapterInitFinished`, `EvtDeviceD0Exit` |
 | Monitors: id, owning handle, serial, mode, name, flags, `ConnectorIndex`, `IDDCX_MONITOR`, CCD ids | `core::Table` | The IOCTL dispatch (`ADD`, `UPDATE_MODE`, `REMOVE`), handle cleanup, the session gate, adapter restart |
-| Handles: version and minor, session, pending `WAIT_EVENT` calls | `core::Table`, keyed by `WDFFILEOBJECT` | The IOCTL dispatch, handle cleanup |
+| Handles: version and minor, user and session (from the first `VersionRequest`), pending `WAIT_EVENT` calls; at most 64 | `core::Table`, keyed by `WDFFILEOBJECT` | The IOCTL dispatch, handle cleanup |
 | Render GPU preference | `core::Table` | `SET_RENDER_ADAPTER` |
 | A handle's undelivered events | `core::Events`, one per handle | Frame threads and the table write; `WAIT_EVENT` and cleanup read |
 | A monitor's swap chain, D3D11 device, texture ring, generation, frame numbers, keys | That monitor's frame thread, alone | The frame thread; others only signal its stop event |
 | The current cursor shape of a monitor | `Mutex<CursorShape>` per monitor | Its frame thread writes; `CURSOR_SHAPE` reads |
-| A monitor's mode, for IddCx's mode callbacks | The `IDDCX_MONITOR`'s WDF context, written once before arrival | `UPDATE_MODE`, before it calls IddCx |
+| A monitor's mode, for IddCx's mode callbacks | The `IDDCX_MONITOR`'s WDF context, behind a lock of its own (one per monitor, a leaf lock held only to copy the mode) | Written before arrival and by `UPDATE_MODE` before it calls IddCx; read by `QueryTargetModes` |
 
 One `Mutex` guards the table. Each handle's events have their own `Mutex`, taken after
 the table's and never the other way. No lock is held while calling IddCx, WDF or D3D11,
@@ -88,9 +88,9 @@ chain. Every callback is `extern "system"`.
 | `EvtIddCxAdapterInitFinished` | IddCx | Marks the adapter started; after a restart, makes the open handles' monitors again. | No. |
 | `EvtDeviceD0Exit` | WDF power | Marks the adapter stopped. | No. |
 | `EvtIddCxDeviceIoControl` | IddCx's queue | Validates and runs a call, or parks a `WAIT_EVENT`. | No: it completes or parks the request and returns. Whether IddCx calls it in parallel is To check (O4). |
-| `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given. | No; it needs no lock. |
+| `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given: the detailed timing, or for a mode over 4095 pixels the DisplayID block. | No; it needs no lock. |
 | `EvtIddCxMonitorGetDefaultDescriptionModes` | IddCx | None: every monitor has an EDID. | No. |
-| `EvtIddCxMonitorQueryTargetModes` | IddCx | The monitor's one mode, from its WDF context. | No; it needs no lock. |
+| `EvtIddCxMonitorQueryTargetModes` | IddCx | The monitor's one mode, copied from its WDF context. | Only on the monitor's own mode lock, held for the copy. |
 | `EvtIddCxAdapterCommitModes` | IddCx | Accepts. | No. |
 | `EvtIddCxMonitorAssignSwapChain` | IddCx | Starts the monitor's frame thread. | No. |
 | `EvtIddCxMonitorUnassignSwapChain` | IddCx | Signals the frame thread to stop and joins it. | Only for the join, which is bounded: the frame thread waits at most 100 ms at a time. |
@@ -132,8 +132,11 @@ never panics (section 9).
   the serial field and as text.
 - One detailed timing in CVT reduced blanking version 2 (VESA CVT 1.2), horizontal and
   vertical: horizontal blanking 80, front porch 8, sync 32; vertical sync 8, back porch
-  6, front porch the rest of at least 460 us of blanking. The code's comments name this
-  standard and take no values from version 1.
+  6, front porch the rest of at least 460 us of blanking, and at least 1 line. The code's
+  comments name this standard and take no values from version 1.
+- The pixel clock is rounded down to the EDID's 10 kHz step, and the mode given to IddCx
+  (`QueryTargetModes`) is made from the same timing, so Windows and the EDID agree on the
+  refresh rate.
 - A mode a detailed timing cannot hold (over 4095 pixels, or a pixel clock over
   655.35 MHz) goes into a DisplayID 1.3 extension block; the base block then keeps
   1920 x 1080 at 60 Hz for readers without DisplayID.
@@ -146,7 +149,8 @@ place by it as well as by the EDID (To check: O15), and the driver keeps nothing
 disk, so the index follows from the serial alone: the driver takes `serial % 16`, or if
 another live monitor has it, the next free index upward, wrapping at 16. A program that
 uses fewer than 16 screen ids with distinct remainders gets the same index for each
-monitor every time.
+monitor every time. The program adds its monitors in ascending screen id order, so that
+when two remainders collide the same monitor gets the next index every time.
 
 ## 5. Frames and the cursor
 
@@ -156,14 +160,15 @@ The frame thread of a monitor:
    `RenderAdapterLuid`) and gives it to the swap chain (`IddCxSwapChainSetDevice`).
 2. Makes three textures of the monitor's size and the swap chain's format, shared with
    named NT handles and a keyed mutex, each with a security descriptor for the handle's
-   user alone and a random name (INTERFACE.md, section 7). It reads the user's SID from
-   the caller's token (`WdfRequestImpersonate`, identification level) when the handle
-   first adds a monitor (To check: O11). It sends
-   `Textures` with a new generation.
+   user alone and a name in `Global\` with a random part (INTERFACE.md, section 7). The
+   user's SID is the one the handle recorded from its token at its first
+   `VersionRequest` (section 9). It sends `Textures` with a new generation.
 3. Waits for a new surface (`IddCxSwapChainReleaseAndAcquireBuffer`; on `E_PENDING` it
    waits on the next-surface event, the cursor event and its stop event).
 4. Takes a texture by the key rules of INTERFACE.md, section 7 (a free one, or the oldest
-   unread one; none means the frame is dropped), copies the surface into it on the GPU,
+   unread one; none means the frame is dropped), checking `AcquireSync`'s code against
+   `S_OK` itself, since `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes; copies the
+   surface into it on the GPU,
    releases it with the frame's number as the key, and calls
    `IddCxSwapChainFinishedProcessingFrame` without waiting for the GPU.
 5. Checks the session gate and posts a `Frame` event.
@@ -174,9 +179,10 @@ program reads frames at its own pace, and only the newest counts.
 **Cursor.** When the swap chain is assigned, the frame thread calls
 `IddCxMonitorSetupHardwareCursor` (shapes up to 256 by 256, alpha and masked colour
 cursors) unless the monitor was added with `ADD_CURSOR_IN_FRAME`. On the cursor event it
-calls `IddCxMonitorQueryHardwareCursor`, keeps a changed shape as the monitor's current
-shape with a new id, and posts a `Cursor` event. When and how often the cursor may be set
-up, and what IddCx reports as the position, is To check (O9).
+calls `IddCxMonitorQueryHardwareCursor2`, keeps a changed shape as the monitor's current
+shape with a new id, and posts a `Cursor` event. Its `X` and `Y` are the top left of the
+cursor image, passed on as they are. When the cursor may be set up, and what happens to a
+larger cursor, is To check (O9).
 
 **Desktop Duplication** stays the program's fallback and its path for physical screens;
 which path runs is the program's choice, and measuring the two is part of the program's
@@ -195,8 +201,9 @@ a GitHub Windows runner (section 7); "PC" means only a real PC shows it.
 | **The driver host crashes** | UMDF restarts it a limited number of times (To check: O6); every monitor is gone. | Its calls fail; it waits for the interface to come back (`CM_Register_Notification`), opens it, sends `VERSION` and `SET_RENDER_ADAPTER`, and adds its monitors one by one. If it does not come back, physical screens only, and it says why. | Runner: end the driver host with `taskkill`, see the interface return and a new `ADD` work. PC: the same while streaming. |
 | **Sleep, hibernation, Modern Standby** | Windows unassigns the swap chains; `EvtDeviceD0Exit`. On resume, if the adapter started again, the driver makes the open handles' monitors again with the same ids, serials and connector indexes, and sends `Arrived`, then `Textures` (To check: O7). A monitor it cannot make again gets `Gone` with `GONE_FAILED`. | Pauses the streams; on `Arrived` places the monitor again; on `Textures` opens them and starts with a keyframe. | Unit: an adapter stop and start keeps ids and serials and sends `Arrived` then `Textures`. PC only for the real thing. |
 | **Fast user switching** | The session gate: no frames, cursor or textures for a handle whose session left the console; its monitors removed with `Gone` and `GONE_SESSION`. `ADD` from a session that is not the console's is refused. | Removes its monitors when its session leaves the console, adds them back on return. | Unit: the gate with a fake session source. PC: switch users while streaming (O12). |
-| **GPU reset or GPU driver update** | The device is lost: the frame thread stops on the first device error, Windows unassigns and assigns a new swap chain (To check: O13), and the driver makes new textures with a new generation, maybe on a new LUID. | Opens the new textures, restarts the encoder with a keyframe. | PC: `dxcap -forcetdr`; runner if the basic render adapter allows it. |
+| **GPU reset or GPU driver update** | The device is lost: the frame thread stops on the first device error or `WAIT_ABANDONED`, Windows unassigns and assigns a new swap chain (To check: O13), and the driver makes new textures with a new generation, maybe on a new LUID. | Opens the new textures, restarts the encoder with a keyframe. | PC: `dxcap -forcetdr`; runner if the basic render adapter allows it. |
 | **The GPU changes on a laptop with two GPUs** | `SET_RENDER_ADAPTER` calls `IddCxAdapterSetRenderAdapter`; Windows moves the swap chains (To check: O14). The next `Textures` names the GPU they are on, even if Windows chose another. | Opens the textures on a D3D11 device of that GPU. | Unit: the preference is kept and applied. PC: a laptop with two GPUs. |
+| **Textures cannot be made** (out of memory, a GPU without shared NT handles) | The frame thread keeps draining the swap chain without copying, sends no `Textures` and no `Frame`, and tries again at the next swap chain. | With no `Textures` 2 s after placing a monitor, it uses Desktop Duplication for that monitor. | Unit: a fake `Idd` whose texture creation fails; the swap chain is still drained and no event is sent. |
 | **A malformed request** | Refused with the status INTERFACE.md, section 10 names; nothing changes. Unknown codes get `STATUS_INVALID_DEVICE_REQUEST`. | Logs the error. | Unit: every rule of `validate()`, and decoding arbitrary bytes never panics. Runner: short, long, wrong `size`, unknown code, another handle's monitor id. |
 | **The adapter is not started** | `ADD` gets `STATUS_DEVICE_NOT_READY`. | Tries again, from 100 ms up to 5 s. | Unit. |
 | **A driver update or repair** | The device restarts with the new package. | Closes its handle on query-remove, then acts as after a host crash. | Runner: update the package with monitors added. PC: through the installer. |
@@ -209,9 +216,11 @@ is forwarded from IddCx's queue into a manual queue that the driver owns
 (`WdfRequestForwardToIoQueue`), which also keeps IddCx's queue free. WDF cancels those
 requests when the handle closes or its process ends, and the driver takes the
 cancellation of a handle's `WAIT_EVENT` as the handle being gone, and removes its
-monitors. That is why the program keeps at least two `WAIT_EVENT` pending and never
-cancels one itself. Whether the forward and the cancellation work as written is To check
-(O3).
+monitors. That is why the program keeps at least two `WAIT_EVENT` pending, never cancels
+one itself, and binds its handle to an I/O completion port: Windows also cancels a
+thread's pending calls when the thread ends, unless the handle is bound to a completion
+port. Whether the forward and the cancellation work as written is To check (O3); a runner
+test sends `WAIT_EVENT` from a thread that then ends, and checks that the monitors stay.
 
 ## 7. Tests
 
@@ -230,8 +239,10 @@ cancels one itself. Whether the forward and the cancellation work as written is 
 clippy and the tests above. If IddCx loads on the runner (O1), the IOCTL tests install
 the driver with a certificate made on the runner for that run only, then: `VERSION`
 with an equal, older and newer major; add, update, remove; another handle's monitor; bad
-input; close the handle and check that CCD has no target left; end the driver host and
-check that the interface returns. Frames only if the runner's basic render adapter gives
+input; `WAIT_EVENT` sent from a thread that then ends; close the handle and check that
+CCD has no target left; end the driver host and check that the interface returns; open
+from a low integrity process, an AppContainer, a restricted token and with a name after
+the interface's path (INTERFACE.md, section 11). Frames only if the runner's basic render adapter gives
 a swap chain.
 
 **Only a real PC:** frames and the cursor, sleep, hibernation and Modern Standby, a GPU
@@ -250,8 +261,8 @@ These are laid in now, so they need no change of structure later.
   outside the supported range (17, or 19 and later; 18 breaks ARM64 bindings); it is
   pinned when the ARM64 job lands.
 - **A newer IddCx.** The driver is built against the IddCx 1.10 headers of WDK
-  10.0.26100 and runs down to 1.9 (`IddMinimumVersionRequired = 9`). `IddCxGetVersion`
-  gives `0x1900` on 22H2, `0x1A00` on 23H2 and `0x1A80` on 24H2. Every call newer than
+  10.0.26100 and runs down to 1.9 (`IddMinimumVersionRequired = 9`; To check: O17).
+  `IddCxGetVersion` gives `0x1900` on 22H2, `0x1A00` on 23H2 and `0x1A80` on 24H2. Every call newer than
   1.9 goes through `function_available` first, and `features` reports what works on this
   PC. IddCx 1.11 (`0x1B00`: D3D12, descriptors in DisplayID only, I2C) needs WDK
   10.0.28000; it is taken only when a feature needs it, D3D12 only if measured faster.
@@ -260,8 +271,6 @@ These are laid in now, so they need no change of structure later.
   available. A monitor with a list of modes would be a new call in a new minor.
 - **More monitors.** `MAX_MONITORS` (16) changes with a driver release.
 - **The cursor in the frame.** `ADD_CURSOR_IN_FRAME` exists in 1.0.
-- **The lock screen.** A session-0 service of the program could take frames later; the
-  named textures already allow it.
 - **More drivers.** Each is a crate under `drivers/`, with its own module in
   `interface/` (as `interface::display`), its own GUID and its own interface version.
 
@@ -270,10 +279,16 @@ These are laid in now, so they need no change of structure later.
 The interface's side is INTERFACE.md, section 11: SDDL, the session gate, handle
 ownership, texture names, limits. How the code keeps it:
 
-- **SDDL.** The INF sets `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)` on the device. Whether it
-  hinders IddCx or the display stack is To check (O10).
-- **Session gate.** In `core`, with the session source behind `Idd`, so it is tested on
-  any OS.
+- **INF.** It sets the SDDL `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)`, `DeviceCharacteristics`
+  `0x100` (`FILE_DEVICE_SECURE_OPEN`) and `UmdfImpersonationLevel = Identification`.
+  `EvtDeviceFileCreate` refuses an open with a name after the interface's path. Whether
+  these work under UMDF and IddCx is To check (O10).
+- **Who calls.** On every gated call and at the first `VersionRequest`, the driver calls
+  `WdfRequestImpersonate` at `SecurityIdentification` and reads `TokenUser` and
+  `TokenSessionId` from the token (To check: O11). It never looks up the calling process
+  by its id: LocalService cannot open a user's process.
+- **Session gate.** In `core`, with the token's answers and the console session behind
+  `Idd`, so it is tested on any OS.
 - **Input.** Every request goes through one `validate()` per structure in `core`, after
   the interface crate's decode: lengths against the buffer, the size field, each value's
   range, every name byte, unknown flags. Nothing is read from a buffer before its length
@@ -305,6 +320,10 @@ ownership, texture names, limits. How the code keeps it:
   helper, behind one Windows prompt: the program removes its monitors, the helper
   updates the driver package and the device, and the program adds them back. A failed
   update rolls back to the previous package, kept in the driver store.
+- **Never older.** No install puts an older driver over a newer one. A rollback and a
+  repair are the only exceptions: they first delete the failed package
+  (`pnputil /delete-driver <oemNN.inf> /uninstall`), because Plug and Play prefers the
+  higher `DriverVer`, then install theirs.
 - **Repair.** When the driver is missing or broken, Prostir offers one button that runs
   the same helper (prostir-app/prostir#681). A driver with an older interface major is
   reported as needing an update, not as broken.
@@ -321,8 +340,9 @@ depends on it is merged.
 2. Whether IddCx passes the driver's own file object callbacks (`EvtFileCleanup`) and
    the request's file object in `EvtIddCxDeviceIoControl` (prostir-app/prostir#470).
 3. The cleanup fallback: a `WAIT_EVENT` forwarded from IddCx's queue into the driver's
-   manual queue stays pending, and is cancelled when its handle closes or its process
-   ends.
+   manual queue stays pending, is cancelled when its handle closes or its process ends,
+   and is not cancelled when the thread that sent it ends on a handle bound to a
+   completion port.
 4. Whether IddCx calls `EvtIddCxDeviceIoControl` in parallel, and whether it calls the
    mode callbacks from inside `IddCxMonitorArrival` on the same thread.
 5. Whether Windows takes a mode outside the EDID's list through
@@ -333,12 +353,15 @@ depends on it is merged.
 8. Whether textures named in the `Global\` namespace, made by the driver host in
    session 0 with a security descriptor for the user, open in the user's session with
    `OpenSharedResourceByName` (prostir-app/prostir#472).
-9. The hardware cursor: when it may be set up, whether IddCx reports the top left or
-   the hot spot, and what happens to a cursor larger than 256 by 256.
-10. Whether the INF's SDDL hinders IddCx or the display stack.
-11. Whether `WdfRequestGetRequestorProcessId` and `ProcessIdToSessionId` give the
-    caller's session from the driver host, for every call, and whether
-    `WdfRequestImpersonate` at identification level gives the caller's SID.
+9. The hardware cursor: when it may be set up, and what happens to a cursor larger than
+   256 by 256.
+10. The INF's security: whether the SDDL hinders IddCx or the display stack; whether
+    UMDF applies `FILE_DEVICE_SECURE_OPEN` and lets `EvtDeviceFileCreate` refuse a
+    trailing name; that a low integrity process opens for reading only, and an
+    AppContainer and a restricted token are refused.
+11. Whether `WdfRequestImpersonate` at `SecurityIdentification`, with
+    `UmdfImpersonationLevel = Identification`, gives the caller's `TokenUser` and
+    `TokenSessionId` on every call.
 12. The session gate: whether `WTSGetActiveConsoleSessionId()` changes before the next
     user's desktop reaches the monitors on a switch.
 13. A GPU reset: the order in which the swap chain fails and Windows assigns a new one.
@@ -348,3 +371,5 @@ depends on it is merged.
     `ConnectorIndex`.
 16. Whether the driver installs with no prompt with Smart App Control on
     (prostir-app/prostir#471).
+17. Whether `IddMinimumVersionRequired = 9` lets the driver, built against the 1.10
+    headers, load on 22H2's IddCx 1.9.

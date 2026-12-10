@@ -59,7 +59,15 @@ monitors. A handle sees and changes only its own monitors.
   present devices only. The driver package makes one device. If there are several, the
   program SHOULD use the first and log the others.
 - The program MUST open it with `CreateFileW`, `GENERIC_READ | GENERIC_WRITE`,
-  `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING` and `FILE_FLAG_OVERLAPPED`.
+  `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING` and
+  `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, the path
+  exactly as `CM_Get_Device_Interface_List` gives it. The driver refuses an open with
+  anything after that path (section 11). Identification lets the driver read who calls,
+  and nothing more.
+- The program MUST bind the handle to an I/O completion port
+  (`CreateIoCompletionPort`) before its first `WAIT_EVENT`. Windows cancels a thread's
+  pending calls when that thread ends, unless the handle is bound to a completion port,
+  and a cancelled `WAIT_EVENT` can mean "handle closed" to the driver (section 5).
 - The program MUST register for notifications on the open handle
   (`CM_Register_Notification` with `CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE`) and close the
   handle on `CM_NOTIFY_ACTION_DEVICEQUERYREMOVE`, so a driver update or repair does not
@@ -81,7 +89,7 @@ Windows' `CTL_CODE` builds them. The codes are those of `display::IOCTL_*`.
 | `REMOVE` | `0x803` | `0x0022E00C` | buffered | read and write | `RemoveRequest` | none |
 | `SET_RENDER_ADAPTER` | `0x804` | `0x0022E010` | buffered | read and write | `SetRenderAdapterRequest` | none |
 | `WAIT_EVENT` | `0x805` | `0x0022E014` | buffered | read and write | none | `Event` |
-| `CURSOR_SHAPE` | `0x806` | `0x0022E01A` | out direct | read and write | `CursorShapeRequest` | `CursorShapeReply` and pixels |
+| `CURSOR_SHAPE` | `0x806` | `0x0022E018` | buffered | read and write | `CursorShapeRequest` | `CursorShapeReply` and pixels |
 
 "Any" is `FILE_ANY_ACCESS`; "read and write" is `FILE_READ_DATA | FILE_WRITE_DATA`.
 The code of `VERSION` is frozen. The driver MUST answer a code it does not know with
@@ -91,8 +99,10 @@ The code of `VERSION` is frozen. The driver MUST answer a code it does not know 
 
 - `VERSION` MUST be the first call on a handle. Any other call before a successful
   `VERSION` of the same major gets `STATUS_INVALID_DEVICE_STATE`.
-- The first `VERSION` with a request fixes the handle's version (section 4). Later
-  `VERSION` calls are answered but change nothing.
+- The first successful `VERSION` with a `VersionRequest` fixes the handle's version
+  (section 4) and records the handle's user and session (section 11). Later `VERSION`
+  calls are answered but change nothing. A `VERSION` with no input is answered and fixes
+  nothing: the handle can still send a `VersionRequest` later.
 - Calls on one handle MAY overlap. The driver handles each call on its own; only
   `WAIT_EVENT` stays pending.
 
@@ -129,11 +139,14 @@ A writer of an answer (`VersionReply`, `AddReply`, `Event`, `CursorShapeReply`):
 
 - MUST accept any output buffer at least as long as the answer's 1.0 size, and MUST
   refuse a shorter one with `STATUS_BUFFER_TOO_SMALL`.
-- MUST write as much of its answer as fits, set `size` to the bytes written, and report
-  that count as the call's output length.
+- MUST write whole fields only: the fields that fit whole, in order, with `size` set to
+  the bytes written, reported as the call's output length. A field is never cut.
 
 So an older program that passes the output buffer it knows gets the fields it knows, and
 a newer program reads the fields an older driver does not have as zero.
+
+A program whose minor is newer than the handle's minor MUST write zero in every request
+field newer than the handle's minor, so that the driver sees the behaviour of that minor.
 
 Decoding MUST NOT panic or read out of bounds for any input bytes, of any length; a test
 of the interface crate MUST check this over arbitrary bytes.
@@ -217,44 +230,30 @@ of the interface crate MUST check this over arbitrary bytes.
     pub kind: u32,              //  4  EVENT_* number
     pub monitor: u32,           //  8
     pub reserved: u32,          // 12
-    pub body: EventBody,        // 16  400 bytes; bytes no field uses are zero
-}
-
-#[repr(C)] pub union EventBody {                                         // 400, align 8
-    pub frame: FrameBody, pub cursor: CursorBody, pub textures: TexturesBody,
-    pub gone: GoneBody, pub arrived: ArrivedBody, pub bytes: [u8; 400],
-}
-
-#[repr(C)] pub struct FrameBody {          // offsets from the start of Event
-    pub generation: u32,        // 16  the texture generation this frame is in
-    pub slot: u32,              // 20  0, 1 or 2: the texture of the ring
-    pub number: u64,            // 24  frame number in the generation, from 1; the key
-    pub qpc: u64,               // 32  when Windows presented it (QueryPerformanceCounter)
-}
-
-#[repr(C)] pub struct CursorBody {
-    pub x: i32,                 // 16  the shape's top left, in the monitor's pixels
-    pub y: i32,                 // 20
-    pub visible: u32,           // 24  1 shown, 0 hidden
-    pub shape_id: u32,          // 28  current shape; 0 if none yet
-}
-
-#[repr(C)] pub struct TexturesBody {
-    pub generation: u32,        // 16  counts up from 1 for each new set
-    pub format: u32,            // 20  the textures' DXGI_FORMAT
-    pub adapter_luid: Luid,     // 24  the GPU the textures are on
-    pub names: [[u16; 64]; 3],  // 32  UTF-16, zero terminated; ends at 416
-}
-
-#[repr(C)] pub struct GoneBody {
-    pub reason: u32,            // 16  GONE_* number
-}
-
-#[repr(C)] pub struct ArrivedBody {
-    pub adapter_luid: Luid,     // 16  as in AddReply
-    pub target_id: u32,         // 24
+    pub body: [u8; 400],        // 16  by kind, below; bytes no field uses are zero
 }
 ```
+
+An event's body is read field by field, by `kind`, into an enum; it is not a union read
+in place (the interface crate has no `unsafe`). Offsets are from the start of the event.
+
+| Kind | Offset | Type | Field | Meaning |
+|---|---|---|---|---|
+| Frame | 16 | `u32` | `generation` | The texture generation this frame is in. |
+| | 20 | `u32` | `slot` | 0, 1 or 2: the texture of the ring. |
+| | 24 | `u64` | `number` | Frame number in the generation, from 1; also the key (section 7). |
+| | 32 | `u64` | `qpc` | When Windows presented it (`QueryPerformanceCounter`). |
+| Cursor | 16 | `i32` | `x` | Where the cursor image's top left is, in the monitor's pixels. |
+| | 20 | `i32` | `y` | |
+| | 24 | `u32` | `visible` | 1 shown, 0 hidden. |
+| | 28 | `u32` | `shape_id` | The current shape; 0 if none yet. |
+| Textures | 16 | `u32` | `generation` | Counts up from 1 for each new set. |
+| | 20 | `u32` | `format` | The textures' `DXGI_FORMAT`. |
+| | 24 | `Luid` | `adapter_luid` | The GPU the textures are on. |
+| | 32 | `[[u16; 64]; 3]` | `names` | UTF-16, each zero terminated; ends at 416. |
+| Gone | 16 | `u32` | `reason` | `GONE_*` number. |
+| Arrived | 16 | `Luid` | `adapter_luid` | As in `AddReply`. |
+| | 24 | `u32` | `target_id` | As in `AddReply`. |
 
 Constants of 1.0:
 
@@ -303,8 +302,8 @@ major version: the interface GUID, the code of `VERSION`, the first 8 bytes of
 3. If the majors differ, the driver still answers, but every other call on the handle
    gets `STATUS_INVALID_DEVICE_STATE`.
 
-`VERSION` with no input bytes is answered too, and leaves the handle unable to make
-other calls. A check that only wants the driver's version (the repair check) MAY use it.
+`VERSION` with no input bytes is answered too and fixes nothing (section 2). A check
+that only wants the driver's version (the repair check) MAY use it.
 
 ### What each side does
 
@@ -326,7 +325,10 @@ Even within its minor, the program MUST skip an event kind it does not know (it 
 - The program installs a driver release only if the release's major equals its own. A
   driver whose interface major changes ships together with the program that speaks it.
 - An installer or update MUST NOT replace an installed driver with an older driver
-  version, whatever the interface versions say.
+  version, whatever the interface versions say. The only exceptions are a rollback after
+  a failed update and a repair: they first delete the failed package
+  (`pnputil /delete-driver <oemNN.inf> /uninstall`), so that Plug and Play, which prefers
+  the higher `DriverVer`, takes the package they install.
 
 ## 5. Calls
 
@@ -342,6 +344,8 @@ Input: `VersionRequest`, or none. Output: `VersionReply`, at least 32 bytes.
   missing because Windows' IddCx is too old (`FEATURE_HDR10` needs 1.10).
 - `iddcx_version` is informational: the program uses `features`, not this number, to
   decide what to do.
+- A handle's state is made at its first successful `VersionRequest`. When 64 handles
+  (`MAX_HANDLES`) already have one, that `VERSION` gets `STATUS_QUOTA_EXCEEDED`.
 
 ### ADD
 
@@ -363,8 +367,7 @@ It MUST also refuse:
 - a `serial` that a live monitor of any handle already has:
   `STATUS_OBJECT_NAME_COLLISION`;
 - an `ADD` when `max_monitors` monitors exist: `STATUS_QUOTA_EXCEEDED`;
-- an `ADD` when the caller's session is not the console session, or not the handle's
-  session (section 11): `STATUS_ACCESS_DENIED`;
+- an `ADD` that fails the session gate (section 11): `STATUS_ACCESS_DENIED`;
 - an `ADD` while the adapter is not started (at start, during sleep):
   `STATUS_DEVICE_NOT_READY`. The program SHOULD try again after a pause, from 100 ms up
   to 5 s.
@@ -391,8 +394,9 @@ program setting it through CCD is To check on a real PC.
 Input: `RemoveRequest`. Output: none.
 
 The driver removes the monitor from Windows. A monitor the handle does not own, or one
-already gone, gets `STATUS_NOT_FOUND`. After `REMOVE` completes, the handle gets no
-event for that monitor id.
+already gone, gets `STATUS_NOT_FOUND`. The driver queues no event for that monitor
+after `REMOVE`, but calls that completed just before it can still reach the program
+afterwards. The program MUST ignore events for a monitor id it does not know.
 
 ### SET_RENDER_ADAPTER
 
@@ -402,7 +406,7 @@ Asks Windows to render all of the driver's monitors on the GPU with this LUID (l
 with two GPUs). It applies to the whole driver, not one handle; the last call wins, and
 it lasts until the driver host stops. A zero LUID removes the preference (To check on a
 real PC). Windows MAY render elsewhere; the `Textures` event always says where the
-textures are. The same session rule as `ADD` applies. The program SHOULD send it before
+textures are. The session gate applies (section 11). The program SHOULD send it before
 its first `ADD` on a new handle.
 
 ### WAIT_EVENT
@@ -413,14 +417,17 @@ The call stays pending until the handle has an event, then completes with one ev
 (section 6). The program MUST keep at least two `WAIT_EVENT` calls pending while it has
 monitors, and send a new one before it handles a completed one. A handle may have at
 most 8 pending; one more gets `STATUS_QUOTA_EXCEEDED`. Closing the handle completes the
-pending calls with `STATUS_CANCELLED`. The program MUST NOT cancel them otherwise: a
-cancelled `WAIT_EVENT` MAY be taken as the handle closing (ARCHITECTURE.md, "When
-IddCx does not pass the file cleanup").
+pending calls with `STATUS_CANCELLED`. The program MUST NOT cancel them otherwise, and
+MUST bind the handle to a completion port (section 2) so that a thread ending does not
+cancel them: a cancelled `WAIT_EVENT` MAY be taken as the handle closing
+(ARCHITECTURE.md, "When IddCx does not pass the file cleanup"). A handle's event space
+is made at its first `ADD`.
 
 ### CURSOR_SHAPE
 
 Input: `CursorShapeRequest`. Output: `CursorShapeReply` followed by the pixels,
-`pitch * height` bytes, in the program's own buffer (`METHOD_OUT_DIRECT`).
+`pitch * height` bytes. The call is buffered like the others: for at most 256 KiB, a
+direct buffer gains nothing under UMDF, which copies the data between processes anyway.
 
 - The output buffer MUST be at least `CURSOR_SHAPE_BUFFER` bytes: 32 plus
   256 * 256 * 4, which holds the largest shape the driver accepts. A shorter one gets
@@ -476,11 +483,11 @@ old frame from a new one.
 - The textures are shared with named NT handles and a keyed mutex
   (`D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`), and
   can at least be bound as a shader resource.
-- The names are opaque to the program: at most 63 UTF-16 units and a zero. The driver
-  MUST make them unguessable (a random part of at least 64 bits) and give access only to
-  the user of the handle's process (section 11). Whether names in the `Global\`
-  namespace, made by the driver host in session 0, open in the user's session is To check
-  on a real PC.
+- The names are opaque to the program: at most 63 UTF-16 units and a zero. Each starts
+  with `Global\`, because the driver host runs in session 0 and the program in the
+  user's session. The driver MUST make them unguessable (a random part of at least 64
+  bits) and give access only to the handle's user (section 11). Whether such names open
+  in the user's session is To check on a real PC.
 - The program opens each texture with `ID3D11Device1::OpenSharedResourceByName`, read
   and write access, on a D3D11 device made on the adapter with `Textures.adapter_luid`.
 
@@ -494,6 +501,11 @@ The keyed mutex's key says who may use a texture:
   or copies it, and releases it with key 0.
 - If the program got `WAIT_TIMEOUT`, the driver has taken the texture back for a newer
   frame: the program MUST skip this frame. It MUST NOT wait with a longer timeout.
+- `AcquireSync` returns `WAIT_TIMEOUT` and `WAIT_ABANDONED` as success codes, so a
+  wrapper that turns failures into errors (Rust's `?`) passes both as success. Both sides
+  MUST compare the returned code with `S_OK` themselves. On `WAIT_ABANDONED`, or a device
+  removed error, the side MUST stop using the textures of that generation and wait for
+  the next `Textures` event (the program) or the next swap chain (the driver).
 - The driver takes a free texture first. If none is free, it MAY take back the texture
   of the oldest frame the program has not acquired, by acquiring it with that frame's
   `number` and a timeout of 0. If the program holds all three, the driver drops the
@@ -509,9 +521,8 @@ Unless the monitor was added with `ADD_CURSOR_IN_FRAME`, the driver asks Windows
 hardware cursor on the monitor, and Windows then leaves the cursor out of the frames.
 The program draws it from `Cursor` events and shapes.
 
-- `x` and `y` are where the shape's top left is on the monitor; they can be negative.
-  Whether IddCx reports this point or the hot spot is To check on a real PC; the driver
-  converts to the top left.
+- `x` and `y` are where the cursor image's top left is on the monitor, as IddCx gives
+  them in `IDARG_OUT_QUERY_HWCURSOR`; they can be negative. The hot spot is in the shape.
 - Shapes are at most 256 by 256 pixels. What Windows does with a larger cursor (draw it
   into the frames) is To check on a real PC.
 - `CURSOR_ALPHA` pixels are 32-bit BGRA with alpha. `CURSOR_MASKED_COLOR` pixels are
@@ -524,6 +535,7 @@ The program draws it from `Cursor` events and shapes.
 |---|---|---|
 | Monitors, all handles together | 16 | `MAX_MONITORS` (driver), `max_monitors` |
 | Pending `WAIT_EVENT` per handle | 8 | `WAIT_EVENT_MAX_PENDING` |
+| Handles with a version, all users together | 64 | `MAX_HANDLES` |
 | Width | 640 to 16384 px | `MIN_WIDTH`, `MAX_SIDE` |
 | Height | 480 to 16384 px | `MIN_HEIGHT`, `MAX_SIDE` |
 | Refresh rate | 1000 to 500000 mHz | `MIN_REFRESH_MHZ`, `MAX_REFRESH_MHZ` |
@@ -550,8 +562,8 @@ The driver completes a failed call with an `NTSTATUS`. The program sees it from
 | `STATUS_NOT_SUPPORTED` | `ERROR_NOT_SUPPORTED` (50) | An unknown flag, or a feature not offered. |
 | `STATUS_NOT_FOUND` | `ERROR_NOT_FOUND` (1168) | A monitor id this handle does not own, or a cursor shape id that is not current. |
 | `STATUS_OBJECT_NAME_COLLISION` | `ERROR_ALREADY_EXISTS` (183) | The serial number is in use. |
-| `STATUS_QUOTA_EXCEEDED` | `ERROR_NOT_ENOUGH_QUOTA` (1816) | Too many monitors, or too many pending `WAIT_EVENT`. |
-| `STATUS_ACCESS_DENIED` | `ERROR_ACCESS_DENIED` (5) | The caller's session is not the console session or not the handle's. |
+| `STATUS_QUOTA_EXCEEDED` | `ERROR_NOT_ENOUGH_QUOTA` (1816) | Too many monitors, pending `WAIT_EVENT` or handles. |
+| `STATUS_ACCESS_DENIED` | `ERROR_ACCESS_DENIED` (5) | The caller is not the handle's user and session, or that session is not the console session. |
 | `STATUS_DEVICE_NOT_READY` | `ERROR_NOT_READY` (21) | The adapter is not started. |
 | `STATUS_CANCELLED` | `ERROR_OPERATION_ABORTED` (995) | A pending `WAIT_EVENT` ended because the handle closed. |
 | `STATUS_UNSUCCESSFUL` | `ERROR_GEN_FAILURE` (31) | Windows refused the monitor. |
@@ -567,35 +579,56 @@ every interactive user of the PC, so it MUST NOT trust the program. These measur
 apply; ARCHITECTURE.md, "Security", says how the code keeps them.
 
 - **Who can open it.** The INF's SDDL, `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)`, lets in SYSTEM
-  and interactive users only: no network logons, no services other than SYSTEM. Every
-  call but `VERSION` needs a handle opened for reading and writing.
-- **Sessions (fast user switching).** Several users can be logged on at once, and only
-  the console session's desktop is shown on the displays, the driver's monitors included.
-  A process in another session MUST NOT get frames of the console user's desktop. The
-  driver records each handle's session at its first `ADD`, from the calling process
-  (`WdfRequestGetRequestorProcessId`, then `ProcessIdToSessionId`). It refuses `ADD`,
-  `UPDATE_MODE` and `SET_RENDER_ADAPTER` unless the caller's session is the handle's
-  session and equals `WTSGetActiveConsoleSessionId()`. It checks the console session
-  again before every `Frame`, `Cursor` and `Textures` event: when the handle's session is
-  no longer the console session, it sends no more of them, removes the handle's monitors
-  and sends `Gone` with `GONE_SESSION`. The program also removes its monitors itself when
-  its session leaves the console and adds them back on return; the driver's check holds
-  even when a program does not. To check on a real PC: that the console session changes
-  before the next user's desktop reaches the monitors.
+  and interactive users only, and the INF sets `DeviceCharacteristics` to `0x100`
+  (`FILE_DEVICE_SECURE_OPEN`), so the same check applies to any name below the device.
+  The driver refuses an open with a name after the interface's path. Per caller:
+
+  | Caller | Outcome |
+  |---|---|
+  | A process of the console user, medium integrity or higher | Opens for reading and writing; every call. |
+  | A low integrity process | The device's default integrity label refuses writing up, so it opens for reading only and can call `VERSION` alone. |
+  | An AppContainer or a restricted token | The SDDL grants no AppContainer SID or restricting SID: the open is refused. |
+  | A user of another session (Remote Desktop, a user switched away) | Opens, but the session gate leaves `VERSION` and `WAIT_EVENT`, which brings nothing without monitors. |
+  | A service other than SYSTEM, a network logon | The open is refused. |
+
+  How UMDF applies `FILE_DEVICE_SECURE_OPEN` and the low integrity case are To check on
+  a real PC.
+- **Who calls.** The INF sets `UmdfImpersonationLevel = Identification`, and the program
+  opens the handle with `SECURITY_IDENTIFICATION` (section 2). On every gated call the
+  driver calls `WdfRequestImpersonate` at `SecurityIdentification` and reads `TokenUser`
+  and `TokenSessionId` from the token. This is the only way the driver learns who calls;
+  it does not look the calling process up by its id, which LocalService could not open.
+- **The session gate (fast user switching).** Several users can be logged on at once, and
+  only the console session's desktop is shown on the displays, the driver's monitors
+  included. A process in another session MUST NOT get frames of the console user's
+  desktop. The handle's user and session are recorded at its first successful
+  `VersionRequest`, which comes before `SET_RENDER_ADAPTER` and `ADD`. The driver refuses
+  `ADD`, `UPDATE_MODE` and `SET_RENDER_ADAPTER` with `STATUS_ACCESS_DENIED` unless the
+  caller is the handle's user, in the handle's session, and that session equals
+  `WTSGetActiveConsoleSessionId()`. It checks the console session again before every
+  `Frame`, `Cursor` and `Textures` event: when the handle's session is no longer the
+  console session, it sends no more of them, removes the handle's monitors and sends
+  `Gone` with `GONE_SESSION`. The program also removes its monitors itself when its
+  session leaves the console and adds them back on return; the driver's check holds even
+  when a program does not. To check on a real PC: identification gives the token's user
+  and session, and the console session changes before the next user's desktop reaches
+  the monitors.
 - **One handle, its own monitors.** A monitor id of another handle gets
   `STATUS_NOT_FOUND`, the same answer as an id that never existed. Only the serial
   number check (`STATUS_OBJECT_NAME_COLLISION`) shows that some live monitor has a
   serial; serial numbers are screen ids, not secrets.
 - **Textures.** Each texture's name has a random part, so another process can neither
   guess it nor make an object of that name first. Its security descriptor gives access
-  to the user of the handle's process alone.
+  to the handle's user alone, read from the token as above.
 - **Input.** Every length is checked against the buffer before a byte is read, every
   field against its range, and the name byte by byte. Nothing is allocated from a size
   the program sent.
-- **Denial of service.** One console user can make up to 16 monitors and keep up to 8
-  calls pending per handle; the event space per handle is fixed. A user who fills the 16
-  monitors keeps other handles of the same session from adding more; other sessions
-  cannot add monitors at all.
+- **Denial of service.** At most 64 handles get state, made at their first
+  `VersionRequest`; a handle's event space, of fixed size, is made only at its first
+  `ADD`, which only the console session can do. One console user can make up to 16
+  monitors and keep up to 8 calls pending per handle. A user who fills the 16 monitors
+  keeps other handles of the same session from adding more; other sessions cannot add
+  monitors at all. Opening many handles without `VERSION` costs the driver nothing.
 - **A crash.** A bug in the driver ends the driver host, not Windows. The driver never
   lets a panic cross into Windows (ARCHITECTURE.md, "Security").
 
