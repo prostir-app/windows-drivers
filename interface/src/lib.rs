@@ -6,12 +6,13 @@
 //!
 //! # Wire rules
 //!
-//! Every structure is little-endian and starts with its own size in bytes (a `u32`,
-//! the size field included). Fields are only ever appended. A reader takes the fields
-//! it knows that the sender's size covers and fills the rest with zeros, so an older
-//! and a newer side understand each other (the same rule as Prostir's protocol). New
-//! calls and flags are added beside the old ones; a change that cannot follow these
-//! rules is a new interface major version.
+//! INTERFACE.md, section 3, is the reference. Every structure is little-endian and
+//! starts with its own size in bytes (a `u32`, the size field included). Fields are
+//! only ever appended. A reader refuses a structure whose size is below its 1.0 size or
+//! beyond the bytes it was given, takes the fields it knows that the size covers and
+//! reads the rest as zero. A writer of an answer needs a buffer of at least the 1.0
+//! size and writes whole fields only. A change that cannot follow these rules is a new
+//! interface major version.
 
 #![no_std]
 
@@ -19,6 +20,105 @@ pub mod display;
 mod wire;
 
 pub use wire::{Error, Message, Reader, Writer};
+
+/// An error the driver completes a call with (INTERFACE.md, section 10): its
+/// `NTSTATUS` for the driver, and the Win32 error the program sees for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// Malformed input: a wrong `size`, a value out of range, a bad name.
+    InvalidParameter,
+    /// The output buffer is shorter than the answer's 1.0 size.
+    BufferTooSmall,
+    /// An unknown call code.
+    InvalidDeviceRequest,
+    /// No successful `VERSION` of the same major on this handle.
+    InvalidDeviceState,
+    /// An unknown flag, or a feature not offered.
+    NotSupported,
+    /// A monitor id this handle does not own, or a cursor shape id that is not current.
+    NotFound,
+    /// The serial number is in use.
+    ObjectNameCollision,
+    /// Too many monitors, pending `WAIT_EVENT` or handles.
+    QuotaExceeded,
+    /// The caller is not the handle's user and session, or that session is not the
+    /// console session.
+    AccessDenied,
+    /// The adapter is not started.
+    DeviceNotReady,
+    /// A pending `WAIT_EVENT` ended because the handle closed.
+    Cancelled,
+    /// Windows refused the monitor.
+    Unsuccessful,
+}
+
+impl Status {
+    /// Every status, in the order of INTERFACE.md's table.
+    pub const ALL: [Self; 12] = [
+        Self::InvalidParameter,
+        Self::BufferTooSmall,
+        Self::InvalidDeviceRequest,
+        Self::InvalidDeviceState,
+        Self::NotSupported,
+        Self::NotFound,
+        Self::ObjectNameCollision,
+        Self::QuotaExceeded,
+        Self::AccessDenied,
+        Self::DeviceNotReady,
+        Self::Cancelled,
+        Self::Unsuccessful,
+    ];
+
+    /// The `NTSTATUS` the driver completes the call with (`STATUS_*` of `ntstatus.h`).
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "NTSTATUS is a LONG; errors have the top bit set"
+    )]
+    pub const fn ntstatus(self) -> i32 {
+        (match self {
+            Self::InvalidParameter => 0xC000_000D_u32,
+            Self::BufferTooSmall => 0xC000_0023,
+            Self::InvalidDeviceRequest => 0xC000_0010,
+            Self::InvalidDeviceState => 0xC000_0184,
+            Self::NotSupported => 0xC000_00BB,
+            Self::NotFound => 0xC000_0225,
+            Self::ObjectNameCollision => 0xC000_0035,
+            Self::QuotaExceeded => 0xC000_0044,
+            Self::AccessDenied => 0xC000_0022,
+            Self::DeviceNotReady => 0xC000_00A3,
+            Self::Cancelled => 0xC000_0120,
+            Self::Unsuccessful => 0xC000_0001,
+        }) as i32
+    }
+
+    /// The Win32 error the program gets from `DeviceIoControl` or
+    /// `GetOverlappedResult` for it.
+    #[must_use]
+    pub const fn win32_error(self) -> u32 {
+        match self {
+            Self::InvalidParameter => 87,
+            Self::BufferTooSmall => 122,
+            Self::InvalidDeviceRequest => 1,
+            Self::InvalidDeviceState => 22,
+            Self::NotSupported => 50,
+            Self::NotFound => 1168,
+            Self::ObjectNameCollision => 183,
+            Self::QuotaExceeded => 1816,
+            Self::AccessDenied => 5,
+            Self::DeviceNotReady => 21,
+            Self::Cancelled => 995,
+            Self::Unsuccessful => 31,
+        }
+    }
+
+    /// The status of a Win32 error, if it is one of the interface's. Any other error
+    /// means the handle is lost (INTERFACE.md, section 10).
+    #[must_use]
+    pub fn from_win32_error(error: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.win32_error() == error)
+    }
+}
 
 /// A GUID, laid out as Windows lays it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,8 +144,6 @@ pub struct Luid {
 
 /// `METHOD_BUFFERED`: input and output copied through one system buffer.
 pub const METHOD_BUFFERED: u32 = 0;
-/// `METHOD_OUT_DIRECT`: the output buffer is the caller's memory, mapped (large data).
-pub const METHOD_OUT_DIRECT: u32 = 2;
 /// `FILE_ANY_ACCESS`: any open handle may send the call.
 pub const FILE_ANY_ACCESS: u32 = 0;
 /// `FILE_READ_DATA | FILE_WRITE_DATA`: only a handle opened for reading and writing.
@@ -70,15 +168,33 @@ mod tests {
             ctl_code(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS),
             0x0022_2000
         );
-        // ... FILE_READ_DATA | FILE_WRITE_DATA, METHOD_OUT_DIRECT
+        // ... FILE_READ_DATA | FILE_WRITE_DATA
         assert_eq!(
             ctl_code(
                 FILE_DEVICE_UNKNOWN,
                 0x806,
-                METHOD_OUT_DIRECT,
+                METHOD_BUFFERED,
                 FILE_READ_WRITE_ACCESS
             ),
-            0x0022_E01A
+            0x0022_E018
         );
+    }
+
+    #[test]
+    fn statuses_match_interface_md() {
+        // INTERFACE.md, section 10: the Win32 error of each status.
+        let win32 = [87, 122, 1, 22, 50, 1168, 183, 1816, 5, 21, 995, 31];
+        for (status, error) in Status::ALL.into_iter().zip(win32) {
+            assert_eq!(status.win32_error(), error, "{status:?}");
+            assert_eq!(Status::from_win32_error(error), Some(status));
+            // Every one is an NTSTATUS error: severity bits 11.
+            assert_eq!(status.ntstatus() as u32 >> 30, 0b11, "{status:?}");
+        }
+        assert_eq!(Status::from_win32_error(0), None);
+        for (i, a) in Status::ALL.iter().enumerate() {
+            for b in &Status::ALL[i + 1..] {
+                assert_ne!(a.ntstatus(), b.ntstatus());
+            }
+        }
     }
 }
