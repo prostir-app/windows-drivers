@@ -1,0 +1,5 @@
+# Windows drivers link the C runtime statically (`wdk-build` refuses to build a driver
+# otherwise). Only for Windows targets, so the crates that build on any OS are built as
+# usual elsewhere.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The crates that build on any OS: formatting, clippy and their tests.
+  any-os:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      # TEMPORARY, first run only: the lock file to commit.
+      - run: cat Cargo.lock
+
+  # The driver: built with the WDK, clippy on everything, and the tests on Windows.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # The WDK from NuGet, pinned: the same 10.0.26100 as on the owner's PC (IddCx 1.10
+      # headers). A new version is a commit that changes this.
+      WDK_VERSION: 10.0.26100.6584
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: 1.100.0
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The WDK's headers and libraries (WDF, IddCx), as windows-drivers-rs's own CI
+      # takes them: the NuGet package, without the Windows SDK packages it depends on
+      # (the runner image has that SDK). Kept in the cache between runs.
+      - name: WDK, from the cache
+        id: wdk-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\wdk
+          key: wdk-nuget-x64-${{ env.WDK_VERSION }}
+      - name: WDK, from NuGet
+        if: steps.wdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: nuget install Microsoft.Windows.WDK.x64 -Version $env:WDK_VERSION -OutputDirectory C:\wdk -DependencyVersion Ignore -NonInteractive
+      - name: WDK, where (for wdk-build)
+        shell: pwsh
+        run: |
+          $root = "C:\wdk\Microsoft.Windows.WDK.x64.$env:WDK_VERSION\c"
+          if (-not (Test-Path "$root\Include\wdf")) { throw "no WDK in $root" }
+          $sdk = ($env:WDK_VERSION -split '\.')[0..2] -join '.'
+          "WDKContentRoot=$root\" >> $env:GITHUB_ENV
+          "Version_Number=$sdk.0" >> $env:GITHUB_ENV
+
+      # libclang for bindgen. The runner image has LLVM; if a new image drops it, a
+      # pinned one is installed.
+      - name: LLVM
+        shell: pwsh
+        run: |
+          $bin = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$bin\libclang.dll")) {
+            choco install llvm --version 19.1.7 -y --no-progress
+          }
+          & "$bin\clang.exe" --version
+          "LIBCLANG_PATH=$bin" >> $env:GITHUB_ENV
+
+      - run: cargo build --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test
+      # What the driver DLL exports (DriverEntry for WDF's stub, and the stub's own).
+      - name: Driver exports
+        shell: pwsh
+        run: '& "$env:LIBCLANG_PATH\llvm-readobj.exe" --coff-exports target\debug\prostir_display.dll'

@@ -1,0 +1,76 @@
+;
+; Prostir Display: the virtual monitor driver of Prostir (UMDF, IddCx).
+;
+; The source of the driver's INF: packaging (stampinf, then inf2cat) fills in
+; DriverVer, $ARCH$ and $UMDFVERSION$. Packaging is not part of the build yet; the
+; next step of prostir-app/prostir#470 adds it and checks this file with infverif.
+;
+
+[Version]
+PnpLockDown = 1
+Signature = "$Windows NT$"
+Class = Display
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer = 2.0
+Provider = %ProviderName%
+CatalogFile = prostir_display.cat
+DriverVer =
+
+[Manufacturer]
+%ProviderName% = Prostir, NT$ARCH$.10.0...22621
+
+[Prostir.NT$ARCH$.10.0...22621]
+%DeviceName% = ProstirDisplay_Install, Root\ProstirDisplay
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+prostir_display.dll = 1
+
+[DestinationDirs]
+ProstirDisplay_Files = 13
+
+[ProstirDisplay_Files]
+prostir_display.dll
+
+[ProstirDisplay_Install.NT]
+CopyFiles = ProstirDisplay_Files
+
+[ProstirDisplay_Install.NT.HW]
+AddReg = ProstirDisplay_HardwareSettings
+
+[ProstirDisplay_HardwareSettings]
+HKR, , "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "ProstirDisplayGroup"
+; The control interface: SYSTEM and the interactive user only.
+HKR, , Security, , "D:P(A;;GA;;;SY)(A;;GRGW;;;IU)"
+
+[ProstirDisplay_Install.NT.Services]
+AddService = WUDFRd, 0x000001fa, WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName = %WudfRdDisplayName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[ProstirDisplay_Install.NT.Wdf]
+UmdfService = ProstirDisplay, ProstirDisplay_UmdfInstall
+UmdfServiceOrder = ProstirDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing = ProcessSharingDisabled
+
+[ProstirDisplay_UmdfInstall]
+UmdfLibraryVersion = $UMDFVERSION$
+ServiceBinary = %13%\prostir_display.dll
+UmdfExtensions = IddCx0102
+
+[Strings]
+ProviderName = "Prostir"
+DeviceName = "Prostir Display"
+DiskName = "Prostir Display installation disk"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+REG_MULTI_SZ = 0x00010000
+REG_SZ = 0x00000000

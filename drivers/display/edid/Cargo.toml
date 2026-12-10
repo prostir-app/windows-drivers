@@ -1,0 +1,14 @@
+[package]
+name = "prostir-display-edid"
+description = "The EDID that Prostir Display gives each virtual monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"

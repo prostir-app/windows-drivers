@@ -1,0 +1,32 @@
+[package]
+name = "prostir-display"
+description = "Prostir Display: the virtual monitor driver of Prostir for Windows (UMDF, IddCx)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# UMDF 2.33: Windows 10 1803 and later, well below the IddCx 1.9 (Windows 11 22H2)
+# the driver needs anyway.
+[package.metadata.wdk.driver-model]
+driver-type = "UMDF"
+umdf-version-major = 2
+target-umdf-version-minor = 33
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+prostir-driver-interface.workspace = true
+prostir-display-edid.workspace = true
+wdk-sys.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true
+wdk-build.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,7 @@
+# The same Rust as Prostir (prostir-app/prostir, rust-toolchain.toml): CI and local
+# builds use it, so clippy finds the same things everywhere. Moving to a newer Rust is a
+# commit of its own.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
