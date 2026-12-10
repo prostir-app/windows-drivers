@@ -42,7 +42,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: prostir-app/prostir/.github/workflows/claims.yml@13827e6380dd59961020b48fe165fdd65bf300d4 # claims-org (prostir #675); moves to dev/0.2.0's merge commit
+    uses: prostir-app/prostir/.github/workflows/claims.yml@796600fcb673218e84f28e7cba588c28ecdb2174 # dev/0.2.0 after #675
     with:
       # False on a scheduled run, which therefore changes things.
       dry_run: ${{ inputs.dry_run == true }}
