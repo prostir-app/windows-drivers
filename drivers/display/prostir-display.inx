@@ -43,8 +43,10 @@ AddReg = ProstirDisplay_HardwareSettings
 [ProstirDisplay_HardwareSettings]
 HKR, , "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
 HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "ProstirDisplayGroup"
-; The control interface: SYSTEM and the interactive user only.
+; The control interface: SYSTEM and the interactive user only, and the same check for
+; any name below the device (FILE_DEVICE_SECURE_OPEN).
 HKR, , Security, , "D:P(A;;GA;;;SY)(A;;GRGW;;;IU)"
+HKR, , DeviceCharacteristics, %REG_DWORD%, 0x100
 
 [ProstirDisplay_Install.NT.Services]
 AddService = WUDFRd, 0x000001fa, WUDFRD_ServiceInstall
@@ -60,6 +62,8 @@ ServiceBinary = %12%\WUDFRd.sys
 UmdfService = ProstirDisplay, ProstirDisplay_UmdfInstall
 UmdfServiceOrder = ProstirDisplay
 UmdfKernelModeClientPolicy = AllowKernelModeClients
+; The driver may learn who calls (WdfRequestImpersonate), and nothing more.
+UmdfImpersonationLevel = Identification
 UmdfHostProcessSharing = ProcessSharingDisabled
 
 [ProstirDisplay_UmdfInstall]
@@ -74,3 +78,4 @@ DiskName = "Prostir Display installation disk"
 WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
 REG_MULTI_SZ = 0x00010000
 REG_SZ = 0x00000000
+REG_DWORD = 0x00010001

@@ -98,19 +98,36 @@ pub fn structure_size<T>(index: _IDDSTRUCTENUM::Type) -> Option<wdk_sys::ULONG> 
     }
 }
 
+/// What [`call_iddcx!`] gives for a function that Windows' IddCx does not have.
+/// Functions that return an `HRESULT` get the same bits, which are a failure there too.
+/// It must not reach the program as it is: INTERFACE.md, section 10, reads
+/// `STATUS_NOT_SUPPORTED` as "a flag or a feature not offered", so the IOCTL dispatch
+/// maps it before it completes a call.
+pub const MISSING: wdk_sys::NTSTATUS = wdk_sys::STATUS_NOT_SUPPORTED;
+
 /// Calls an IddCx function by name, the way IddCx.h's inline function of that name
 /// does: `call_iddcx!(IddCxDeviceInitialize, device)`. Use inside `unsafe`: the
-/// arguments must be what IddCx documents, and a function beyond the first
-/// `IDD_ALWAYS_AVAILABLE_FUNCTION_COUNT` must pass [`function_available`] first.
+/// arguments must be what IddCx documents.
+///
+/// It never panics, since it runs inside callbacks: a function that Windows' IddCx
+/// does not have ([`function_available`]), or whose entry is empty, gives [`MISSING`]
+/// without a call.
 macro_rules! call_iddcx {
     ($name:ident $(, $arg:expr)* $(,)?) => {{
-        let entry = $crate::iddcx::function_entry($crate::iddcx::functions::$name::INDEX);
-        let function = ::core::mem::transmute::<
-            $crate::iddcx::PFN_IDD_CX,
-            $crate::iddcx::functions::$name::Pfn,
-        >(entry)
-        .expect(concat!(stringify!($name), " is missing from IddCx's function table"));
-        function($crate::iddcx::driver_globals() $(, $arg)*)
+        let index = $crate::iddcx::functions::$name::INDEX;
+        if $crate::iddcx::function_available(index) {
+            let entry = $crate::iddcx::function_entry(index);
+            match ::core::mem::transmute::<
+                $crate::iddcx::PFN_IDD_CX,
+                $crate::iddcx::functions::$name::Pfn,
+            >(entry)
+            {
+                Some(function) => function($crate::iddcx::driver_globals() $(, $arg)*),
+                None => $crate::iddcx::MISSING,
+            }
+        } else {
+            $crate::iddcx::MISSING
+        }
     }};
 }
 

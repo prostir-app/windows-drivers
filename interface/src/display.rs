@@ -1,9 +1,10 @@
 //! Prostir Display, the virtual monitor driver: its device interface, calls and events.
 //!
-//! The program opens the driver's device interface ([`INTERFACE_GUID`]) and sends the
-//! calls below with `DeviceIoControl`. A monitor lives exactly as long as the handle
-//! that added it: when the handle closes (the program exits or crashes), the driver
-//! removes the handle's monitors. A handle sees and removes only its own monitors.
+//! INTERFACE.md is the reference for everything here: names, codes, sizes and limits
+//! are copied from it. The program opens the driver's device interface
+//! ([`INTERFACE_GUID`]), sends [`IOCTL_VERSION`] first, and then the other calls with
+//! `DeviceIoControl`. A monitor lives exactly as long as the handle that added it, and
+//! a handle sees and changes only its own monitors.
 //!
 //! Frames, cursor moves and lost monitors reach the program as answers to
 //! [`IOCTL_WAIT_EVENT`] calls it keeps pending, so nothing polls.
@@ -11,10 +12,11 @@
 use crate::wire::{Message, Reader, Writer};
 use crate::{
     FILE_ANY_ACCESS, FILE_DEVICE_UNKNOWN, FILE_READ_WRITE_ACCESS, Guid, Luid, METHOD_BUFFERED,
-    METHOD_OUT_DIRECT, ctl_code,
+    Status, ctl_code,
 };
 
 /// The device interface the driver registers: `{1A0EB958-043B-4444-8D5A-593E77292490}`.
+/// Frozen.
 pub const INTERFACE_GUID: Guid = Guid {
     data1: 0x1A0E_B958,
     data2: 0x043B,
@@ -22,56 +24,109 @@ pub const INTERFACE_GUID: Guid = Guid {
     data4: [0x8D, 0x5A, 0x59, 0x3E, 0x77, 0x29, 0x24, 0x90],
 };
 
-/// Interface major version: the program works only with a driver of the same major
-/// and otherwise asks for a driver update and runs on physical screens.
+/// Interface major version: a handle works only when the program's and the driver's
+/// majors are equal (INTERFACE.md, section 4).
 pub const INTERFACE_MAJOR: u16 = 1;
-/// Interface minor version: raised when calls, flags or fields are added.
+/// Interface minor version: raised by every addition.
 pub const INTERFACE_MINOR: u16 = 0;
 
+// Limits (INTERFACE.md, section 9). `MAX_MONITORS` is the driver's own.
+
+/// Pending [`IOCTL_WAIT_EVENT`] calls a handle may have.
+pub const WAIT_EVENT_MAX_PENDING: u32 = 8;
+/// Handles with a version, all users together.
+pub const MAX_HANDLES: u32 = 64;
+/// The narrowest monitor, in pixels.
+pub const MIN_WIDTH: u32 = 640;
+/// The lowest monitor, in pixels.
+pub const MIN_HEIGHT: u32 = 480;
+/// The widest and the highest monitor, in pixels.
+pub const MAX_SIDE: u32 = 16384;
+/// The lowest refresh rate, in millihertz.
+pub const MIN_REFRESH_MHZ: u32 = 1000;
+/// The highest refresh rate, in millihertz.
+pub const MAX_REFRESH_MHZ: u32 = 500_000;
+/// Longest monitor name, in printable ASCII bytes (the EDID's name field holds 13).
+pub const NAME_MAX: usize = 13;
 /// How many textures each monitor's frames go through, in turn.
 pub const TEXTURE_RING: usize = 3;
+/// Longest texture name, in UTF-16 units, the closing zero included.
+pub const TEXTURE_NAME_MAX: usize = 64;
+/// The widest and the highest cursor shape, in pixels.
+pub const CURSOR_MAX_SIDE: u32 = 256;
+/// The least output buffer of [`IOCTL_CURSOR_SHAPE`]: the reply and the pixels of the
+/// largest shape, 32-bit each.
+pub const CURSOR_SHAPE_BUFFER: usize =
+    CursorShapeReply::MIN_SIZE + (CURSOR_MAX_SIDE * CURSOR_MAX_SIDE * 4) as usize;
 
-/// Longest monitor name, in ASCII characters (the EDID's name field holds 13).
-pub const NAME_MAX: usize = 13;
-
-const fn call(function: u32, method: u32, access: u32) -> u32 {
-    ctl_code(FILE_DEVICE_UNKNOWN, function, method, access)
+const fn call(function: u32, access: u32) -> u32 {
+    ctl_code(FILE_DEVICE_UNKNOWN, function, METHOD_BUFFERED, access)
 }
 
-/// No input; answers [`VersionReply`]. Any handle may ask.
-pub const IOCTL_VERSION: u32 = call(0x800, METHOD_BUFFERED, FILE_ANY_ACCESS);
+/// [`VersionRequest`] or no input; answers [`VersionReply`]. Any handle may ask. The
+/// code is frozen.
+pub const IOCTL_VERSION: u32 = call(0x800, FILE_ANY_ACCESS);
 /// [`AddRequest`]; answers [`AddReply`].
-pub const IOCTL_ADD: u32 = call(0x801, METHOD_BUFFERED, FILE_READ_WRITE_ACCESS);
-/// [`UpdateModeRequest`]; no output. The monitor keeps its place and its windows.
-pub const IOCTL_UPDATE_MODE: u32 = call(0x802, METHOD_BUFFERED, FILE_READ_WRITE_ACCESS);
+pub const IOCTL_ADD: u32 = call(0x801, FILE_READ_WRITE_ACCESS);
+/// [`UpdateModeRequest`]; no output. The monitor keeps its id and its place.
+pub const IOCTL_UPDATE_MODE: u32 = call(0x802, FILE_READ_WRITE_ACCESS);
 /// [`RemoveRequest`]; no output.
-pub const IOCTL_REMOVE: u32 = call(0x803, METHOD_BUFFERED, FILE_READ_WRITE_ACCESS);
+pub const IOCTL_REMOVE: u32 = call(0x803, FILE_READ_WRITE_ACCESS);
 /// [`SetRenderAdapterRequest`]; no output. Which GPU draws the monitors (laptops with
 /// two GPUs).
-pub const IOCTL_SET_RENDER_ADAPTER: u32 = call(0x804, METHOD_BUFFERED, FILE_READ_WRITE_ACCESS);
-/// No input; completes with one [`Event`] when there is one. The program keeps a few
-/// pending; closing the handle cancels them.
-pub const IOCTL_WAIT_EVENT: u32 = call(0x805, METHOD_BUFFERED, FILE_READ_WRITE_ACCESS);
+pub const IOCTL_SET_RENDER_ADAPTER: u32 = call(0x804, FILE_READ_WRITE_ACCESS);
+/// No input; completes with one [`Event`] when there is one.
+pub const IOCTL_WAIT_EVENT: u32 = call(0x805, FILE_READ_WRITE_ACCESS);
 /// [`CursorShapeRequest`]; answers [`CursorShapeReply`] followed by the shape's
-/// pixels, in the caller's own buffer (`METHOD_OUT_DIRECT`).
-pub const IOCTL_CURSOR_SHAPE: u32 = call(0x806, METHOD_OUT_DIRECT, FILE_READ_WRITE_ACCESS);
+/// pixels, in an output buffer of at least [`CURSOR_SHAPE_BUFFER`] bytes.
+pub const IOCTL_CURSOR_SHAPE: u32 = call(0x806, FILE_READ_WRITE_ACCESS);
 
-/// [`VersionReply::features`]: the hardware cursor, as shape and position apart from
-/// the frames.
+/// [`VersionReply::features`]: cursor events and [`IOCTL_CURSOR_SHAPE`] work.
 pub const FEATURE_HARDWARE_CURSOR: u64 = 1 << 0;
-/// [`VersionReply::features`]: frames through shared textures ([`Event::Textures`],
-/// [`Event::Frame`]).
+/// [`VersionReply::features`]: [`Event::Textures`] and [`Event::Frame`] work.
 pub const FEATURE_FRAMES: u64 = 1 << 1;
-/// [`VersionReply::features`]: HDR10 monitors (IddCx 1.10 and later).
+/// [`VersionReply::features`]: [`ADD_HDR10`] works (IddCx 1.10 and later).
 pub const FEATURE_HDR10: u64 = 1 << 2;
 
-/// [`AddRequest::flags`]: an HDR10 monitor. Only when [`FEATURE_HDR10`] is offered.
+/// [`AddRequest::flags`]: an HDR10 monitor.
 pub const ADD_HDR10: u32 = 1 << 0;
-/// [`AddRequest::flags`]: the cursor drawn into the frames instead of apart.
+/// [`AddRequest::flags`]: no hardware cursor; Windows draws the cursor into the frames.
 pub const ADD_CURSOR_IN_FRAME: u32 = 1 << 1;
+/// Every `ADD_*` flag of this version.
+const ADD_KNOWN: u32 = ADD_HDR10 | ADD_CURSOR_IN_FRAME;
 
-/// A monitor's name as Windows shows it: printable ASCII, at most [`NAME_MAX`]
-/// characters, padded with zeros.
+/// [`Event`] kind: a new frame.
+pub const EVENT_FRAME: u32 = 1;
+/// [`Event`] kind: the cursor moved or changed.
+pub const EVENT_CURSOR: u32 = 2;
+/// [`Event`] kind: a new set of textures.
+pub const EVENT_TEXTURES: u32 = 3;
+/// [`Event`] kind: the monitor is gone.
+pub const EVENT_GONE: u32 = 4;
+/// [`Event`] kind: the monitor was made again, with new CCD ids.
+pub const EVENT_ARRIVED: u32 = 5;
+
+/// [`Event::Gone`]: the driver could not keep the monitor or bring it back.
+pub const GONE_FAILED: u32 = 1;
+/// [`Event::Gone`]: the handle's session left the console.
+pub const GONE_SESSION: u32 = 2;
+
+// The cursor kinds are the interface's own numbers, not IddCx's: the driver maps each
+// IddCx shape type to one of them by name (INTERFACE.md, section 8).
+
+/// [`CursorShapeReply::kind`]: 32-bit BGRA with alpha.
+pub const CURSOR_ALPHA: u32 = 1;
+/// [`CursorShapeReply::kind`]: 32-bit BGRA whose alpha byte is a mask: 0 replaces the
+/// screen pixel, `0xFF` is XOR with it.
+pub const CURSOR_MASKED_COLOR: u32 = 2;
+
+/// Bytes of an event's header (size, kind, monitor, reserved).
+pub const EVENT_HEADER: usize = 16;
+/// Bytes of an event's body, read by kind.
+const EVENT_BODY: usize = 400;
+
+/// A monitor's name as Windows shows it: up to [`NAME_MAX`] printable ASCII bytes,
+/// then zeros to the 16th byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MonitorName([u8; 16]);
 
@@ -80,26 +135,95 @@ impl MonitorName {
     #[must_use]
     pub fn new(name: &str) -> Option<Self> {
         let b = name.as_bytes();
-        if b.len() > NAME_MAX || !b.iter().all(|c| (0x20..0x7F).contains(c)) {
-            return None;
-        }
         let mut v = [0; 16];
-        v[..b.len()].copy_from_slice(b);
-        Some(Self(v))
+        v.get_mut(..b.len())?.copy_from_slice(b);
+        let name = Self(v);
+        name.is_valid().then_some(name)
     }
 
-    /// The name's characters, without the padding.
+    /// The 16 bytes as they go on the wire.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
+    /// Whether the bytes are 0 to [`NAME_MAX`] printable ASCII bytes (`0x20` to
+    /// `0x7E`) followed only by zeros. Bytes read from the wire may be anything.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let len = self.0.iter().position(|&c| c == 0).unwrap_or(self.0.len());
+        let (text, rest) = self.0.split_at(len);
+        len <= NAME_MAX
+            && text.iter().all(|c| (0x20..=0x7E).contains(c))
+            && rest.iter().all(|&c| c == 0)
+    }
+
+    /// The name's bytes before the first zero, at most [`NAME_MAX`].
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        let len = self.0[..NAME_MAX]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(NAME_MAX);
-        &self.0[..len]
+        let len = self.0.iter().position(|&c| c == 0).unwrap_or(self.0.len());
+        self.0.get(..len.min(NAME_MAX)).unwrap_or_default()
     }
 }
 
-/// What the driver is and can do; the answer to [`IOCTL_VERSION`].
+/// The checks of `ADD` and `UPDATE_MODE` on a mode (INTERFACE.md, section 5).
+fn validate_mode(width: u32, height: u32, refresh_mhz: u32) -> Result<(), Status> {
+    let ok = (MIN_WIDTH..=MAX_SIDE).contains(&width)
+        && (MIN_HEIGHT..=MAX_SIDE).contains(&height)
+        && (MIN_REFRESH_MHZ..=MAX_REFRESH_MHZ).contains(&refresh_mhz);
+    if ok {
+        Ok(())
+    } else {
+        Err(Status::InvalidParameter)
+    }
+}
+
+fn luid_bytes(l: Luid) -> [u8; 8] {
+    let mut b = [0; 8];
+    let (low, high) = b.split_at_mut(4);
+    low.copy_from_slice(&l.low.to_le_bytes());
+    high.copy_from_slice(&l.high.to_le_bytes());
+    b
+}
+
+fn read_luid(r: &mut Reader<'_>) -> Luid {
+    let b: [u8; 8] = r.array();
+    let mut half = Reader::new(&b);
+    Luid {
+        low: half.u32(),
+        high: half.i32(),
+    }
+}
+
+/// The program's version: the input of [`IOCTL_VERSION`]. Its first 8 bytes are
+/// frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VersionRequest {
+    /// [`INTERFACE_MAJOR`] of the program.
+    pub interface_major: u16,
+    /// [`INTERFACE_MINOR`] of the program.
+    pub interface_minor: u16,
+}
+
+impl Message for VersionRequest {
+    const MIN_SIZE: usize = 8;
+    const SIZE: usize = 8;
+
+    fn write_fields(&self, w: &mut Writer<'_>) {
+        w.u16(self.interface_major);
+        w.u16(self.interface_minor);
+    }
+
+    fn read_fields(r: &mut Reader<'_>) -> Self {
+        Self {
+            interface_major: r.u16(),
+            interface_minor: r.u16(),
+        }
+    }
+}
+
+/// What the driver is and can do; the answer to [`IOCTL_VERSION`]. Its first 8 bytes
+/// are frozen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VersionReply {
     /// [`INTERFACE_MAJOR`] of the driver.
@@ -108,23 +232,26 @@ pub struct VersionReply {
     pub interface_minor: u16,
     /// The driver's own version: major, minor, patch.
     pub driver_version: [u16; 3],
-    /// The IddCx version Windows runs, as `IddCxGetVersion` gives it (`0x1A80` is 1.10).
+    /// The IddCx version Windows runs, as `IddCxGetVersion` gives it; 0 if unknown.
+    /// Informational: the program decides by [`VersionReply::features`].
     pub iddcx_version: u32,
-    /// The most monitors the driver offers at once (all handles together).
+    /// The most monitors at once, all handles together.
     pub max_monitors: u32,
     /// `FEATURE_*` bits.
     pub features: u64,
 }
 
 impl Message for VersionReply {
-    const SIZE: usize = 4 + 2 + 2 + 6 + 2 + 4 + 4 + 8;
+    const MIN_SIZE: usize = 32;
+    const SIZE: usize = 32;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         w.u16(self.interface_major);
         w.u16(self.interface_minor);
-        for v in self.driver_version {
-            w.u16(v);
-        }
+        // One field, written whole.
+        let [a, b, c] = self.driver_version.map(u16::to_le_bytes);
+        w.bytes(&[a[0], a[1], b[0], b[1], c[0], c[1]]);
+        // reserved
         w.u16(0);
         w.u32(self.iddcx_version);
         w.u32(self.max_monitors);
@@ -135,7 +262,7 @@ impl Message for VersionReply {
         let interface_major = r.u16();
         let interface_minor = r.u16();
         let driver_version = [r.u16(), r.u16(), r.u16()];
-        let _ = r.u16();
+        let _reserved = r.u16();
         Self {
             interface_major,
             interface_minor,
@@ -157,7 +284,7 @@ pub struct AddRequest {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Refresh rate in millihertz (60 Hz is 60 000).
+    /// Refresh rate in millihertz (60 Hz is 60000).
     pub refresh_mhz: u32,
     /// `ADD_*` bits.
     pub flags: u32,
@@ -166,7 +293,8 @@ pub struct AddRequest {
 }
 
 impl Message for AddRequest {
-    const SIZE: usize = 4 + 5 * 4 + 16;
+    const MIN_SIZE: usize = 40;
+    const SIZE: usize = 40;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         w.u32(self.serial);
@@ -187,42 +315,53 @@ impl Message for AddRequest {
             name: MonitorName(r.array()),
         }
     }
+
+    /// The mode's ranges and the name: [`Status::InvalidParameter`]; a flag this
+    /// version does not know: [`Status::NotSupported`]. Whether [`ADD_HDR10`] is
+    /// offered, and whether an EDID can describe the mode, the driver checks.
+    fn validate(&self) -> Result<(), Status> {
+        validate_mode(self.width, self.height, self.refresh_mhz)?;
+        if !self.name.is_valid() {
+            return Err(Status::InvalidParameter);
+        }
+        if self.flags & !ADD_KNOWN != 0 {
+            return Err(Status::NotSupported);
+        }
+        Ok(())
+    }
 }
 
 /// The monitor that [`IOCTL_ADD`] made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AddReply {
-    /// The driver's number for it, used in the other calls and in events.
+    /// The driver's id of the monitor, never 0, used in the other calls and in events.
     pub monitor: u32,
-    /// The adapter Windows shows it on, for the display configuration (CCD) calls.
+    /// The display adapter's LUID, for the display configuration (CCD) calls.
     pub adapter_luid: Luid,
-    /// Its target id on that adapter, for the same calls.
+    /// The target id on that adapter, for the same calls.
     pub target_id: u32,
 }
 
 impl Message for AddReply {
-    const SIZE: usize = 4 + 4 + 8 + 4;
+    const MIN_SIZE: usize = 20;
+    const SIZE: usize = 20;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         w.u32(self.monitor);
-        w.u32(self.adapter_luid.low);
-        w.i32(self.adapter_luid.high);
+        w.bytes(&luid_bytes(self.adapter_luid));
         w.u32(self.target_id);
     }
 
     fn read_fields(r: &mut Reader<'_>) -> Self {
         Self {
             monitor: r.u32(),
-            adapter_luid: Luid {
-                low: r.u32(),
-                high: r.i32(),
-            },
+            adapter_luid: read_luid(r),
             target_id: r.u32(),
         }
     }
 }
 
-/// Change a monitor's size or rate: [`IOCTL_UPDATE_MODE`].
+/// Change a monitor's mode: [`IOCTL_UPDATE_MODE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UpdateModeRequest {
     /// [`AddReply::monitor`].
@@ -236,7 +375,8 @@ pub struct UpdateModeRequest {
 }
 
 impl Message for UpdateModeRequest {
-    const SIZE: usize = 4 + 4 * 4;
+    const MIN_SIZE: usize = 20;
+    const SIZE: usize = 20;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         w.u32(self.monitor);
@@ -253,6 +393,11 @@ impl Message for UpdateModeRequest {
             refresh_mhz: r.u32(),
         }
     }
+
+    /// The same mode rules as [`AddRequest`]: [`Status::InvalidParameter`].
+    fn validate(&self) -> Result<(), Status> {
+        validate_mode(self.width, self.height, self.refresh_mhz)
+    }
 }
 
 /// Remove a monitor: [`IOCTL_REMOVE`].
@@ -263,7 +408,8 @@ pub struct RemoveRequest {
 }
 
 impl Message for RemoveRequest {
-    const SIZE: usize = 4 + 4;
+    const MIN_SIZE: usize = 8;
+    const SIZE: usize = 8;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         w.u32(self.monitor);
@@ -277,25 +423,20 @@ impl Message for RemoveRequest {
 /// Which GPU draws the monitors: [`IOCTL_SET_RENDER_ADAPTER`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SetRenderAdapterRequest {
-    /// The GPU's adapter LUID (the one with the better encoder).
+    /// A GPU's adapter LUID; zero for no preference.
     pub luid: Luid,
 }
 
 impl Message for SetRenderAdapterRequest {
-    const SIZE: usize = 4 + 8;
+    const MIN_SIZE: usize = 12;
+    const SIZE: usize = 12;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
-        w.u32(self.luid.low);
-        w.i32(self.luid.high);
+        w.bytes(&luid_bytes(self.luid));
     }
 
     fn read_fields(r: &mut Reader<'_>) -> Self {
-        Self {
-            luid: Luid {
-                low: r.u32(),
-                high: r.i32(),
-            },
-        }
+        Self { luid: read_luid(r) }
     }
 }
 
@@ -309,7 +450,8 @@ pub struct CursorShapeRequest {
 }
 
 impl Message for CursorShapeRequest {
-    const SIZE: usize = 4 + 4 + 4;
+    const MIN_SIZE: usize = 12;
+    const SIZE: usize = 12;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         w.u32(self.monitor);
@@ -329,11 +471,11 @@ impl Message for CursorShapeRequest {
 pub struct CursorShapeReply {
     /// The shape id.
     pub id: u32,
-    /// IddCx's shape type: 1 monochrome, 2 colour (BGRA), 4 masked colour.
+    /// [`CURSOR_ALPHA`] or [`CURSOR_MASKED_COLOR`].
     pub kind: u32,
     /// Width in pixels.
     pub width: u32,
-    /// Height in pixels (for monochrome: twice the shape, AND mask then XOR mask).
+    /// Height in pixels.
     pub height: u32,
     /// Bytes per row of the pixels.
     pub pitch: u32,
@@ -344,7 +486,8 @@ pub struct CursorShapeReply {
 }
 
 impl Message for CursorShapeReply {
-    const SIZE: usize = 4 + 7 * 4;
+    const MIN_SIZE: usize = 32;
+    const SIZE: usize = 32;
 
     fn write_fields(&self, w: &mut Writer<'_>) {
         for v in [
@@ -373,67 +516,72 @@ impl Message for CursorShapeReply {
     }
 }
 
-/// [`Event::Gone`]: the driver could not keep the monitor or bring it back (after
-/// sleep, a GPU reset or a driver host restart). More reasons may be added.
-pub const GONE_FAILED: u32 = 1;
-
-/// Longest texture name, in UTF-16 units, the closing zero included.
-pub const TEXTURE_NAME_MAX: usize = 64;
-
-/// What [`IOCTL_WAIT_EVENT`] answers.
+/// What [`IOCTL_WAIT_EVENT`] answers: a 16-byte header (size, kind, monitor, reserved)
+/// and a 400-byte body read by kind.
 #[allow(
     clippy::large_enum_variant,
     reason = "one event at a time, no allocator in no_std"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// A new frame is in texture `slot`; the program holds the texture's keyed mutex
-    /// while it reads it. If the program holds all of them, the driver drops frames.
+    /// A new frame is in texture `slot` of generation `generation`, with key `number`.
     Frame {
         /// [`AddReply::monitor`].
         monitor: u32,
-        /// Which texture of the ring.
+        /// The texture generation this frame is in.
+        generation: u32,
+        /// 0, 1 or 2: the texture of the ring.
         slot: u32,
-        /// The frame's number, counting from 1 for each texture generation.
+        /// Frame number in the generation, from 1; also the keyed mutex's key.
         number: u64,
         /// When Windows presented it (`QueryPerformanceCounter`).
         qpc: u64,
     },
-    /// The cursor moved or changed; position with every event, the shape by id.
+    /// The cursor moved, changed shape, appeared or hid.
     Cursor {
         /// [`AddReply::monitor`].
         monitor: u32,
-        /// Position of the shape's top left, in the monitor's pixels.
+        /// Where the cursor image's top left is, in the monitor's pixels.
         x: i32,
-        /// Position of the shape's top left, in the monitor's pixels.
+        /// Where the cursor image's top left is, in the monitor's pixels.
         y: i32,
         /// Whether it shows.
         visible: bool,
-        /// The current shape; fetch it with [`IOCTL_CURSOR_SHAPE`] when it is new.
+        /// The current shape, 0 if none yet; fetch it with [`IOCTL_CURSOR_SHAPE`]
+        /// when it is new.
         shape_id: u32,
     },
-    /// The monitor's textures, made anew: at the start, after a mode change, a GPU
-    /// reset or a driver update (a new generation, maybe a new adapter).
+    /// The monitor has a new set of textures.
     Textures {
         /// [`AddReply::monitor`].
         monitor: u32,
-        /// Counts up with each new set.
+        /// Counts up from 1 for each new set.
         generation: u32,
         /// The textures' `DXGI_FORMAT`.
         format: u32,
-        /// The adapter they are on.
+        /// The GPU the textures are on.
         adapter_luid: Luid,
-        /// Their names for `OpenSharedResourceByName`, zero-terminated UTF-16.
+        /// Their names for `OpenSharedResourceByName`, UTF-16, each zero terminated.
         names: [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING],
     },
-    /// The monitor is gone and will not come back (`GONE_*`).
+    /// The monitor is gone and will not come back.
     Gone {
         /// [`AddReply::monitor`].
         monitor: u32,
         /// `GONE_*`.
         reason: u32,
     },
-    /// An event of a newer driver that this side does not know; skip it.
+    /// The driver made the monitor again after its adapter restarted; the CCD ids may
+    /// be new.
+    Arrived {
+        /// [`AddReply::monitor`].
+        monitor: u32,
+        /// As in [`AddReply`].
+        adapter_luid: Luid,
+        /// As in [`AddReply`].
+        target_id: u32,
+    },
+    /// An event kind this side does not know; skip it.
     Unknown {
         /// Its kind number.
         kind: u32,
@@ -442,41 +590,49 @@ pub enum Event {
     },
 }
 
-const EVENT_FRAME: u32 = 1;
-const EVENT_CURSOR: u32 = 2;
-const EVENT_TEXTURES: u32 = 3;
-const EVENT_GONE: u32 = 4;
-
 impl Event {
-    fn kind_and_monitor(&self) -> (u32, u32) {
+    /// The event's `EVENT_*` number.
+    #[must_use]
+    pub const fn kind(&self) -> u32 {
         match *self {
-            Self::Frame { monitor, .. } => (EVENT_FRAME, monitor),
-            Self::Cursor { monitor, .. } => (EVENT_CURSOR, monitor),
-            Self::Textures { monitor, .. } => (EVENT_TEXTURES, monitor),
-            Self::Gone { monitor, .. } => (EVENT_GONE, monitor),
-            Self::Unknown { kind, monitor } => (kind, monitor),
+            Self::Frame { .. } => EVENT_FRAME,
+            Self::Cursor { .. } => EVENT_CURSOR,
+            Self::Textures { .. } => EVENT_TEXTURES,
+            Self::Gone { .. } => EVENT_GONE,
+            Self::Arrived { .. } => EVENT_ARRIVED,
+            Self::Unknown { kind, .. } => kind,
         }
     }
-}
 
-impl Message for Event {
-    // Kind and monitor, then room for the largest kind (Textures); each kind's fields
-    // are appended to by the wire rules like any structure's.
-    const SIZE: usize = 4 + 4 + 4 + 4 + 4 + 8 + TEXTURE_RING * TEXTURE_NAME_MAX * 2;
+    /// The monitor it is about.
+    #[must_use]
+    pub const fn monitor(&self) -> u32 {
+        match *self {
+            Self::Frame { monitor, .. }
+            | Self::Cursor { monitor, .. }
+            | Self::Textures { monitor, .. }
+            | Self::Gone { monitor, .. }
+            | Self::Arrived { monitor, .. }
+            | Self::Unknown { monitor, .. } => monitor,
+        }
+    }
 
-    fn write_fields(&self, w: &mut Writer<'_>) {
-        let (kind, monitor) = self.kind_and_monitor();
-        w.u32(kind);
-        w.u32(monitor);
-        let mut written = 0;
+    /// The body's bytes; bytes no field uses are zero.
+    fn body(&self) -> [u8; EVENT_BODY] {
+        let mut body = [0; EVENT_BODY];
+        let mut w = Writer::new(&mut body);
         match *self {
             Self::Frame {
-                slot, number, qpc, ..
+                generation,
+                slot,
+                number,
+                qpc,
+                ..
             } => {
+                w.u32(generation);
                 w.u32(slot);
                 w.u64(number);
                 w.u64(qpc);
-                written = 4 + 8 + 8;
             }
             Self::Cursor {
                 x,
@@ -489,7 +645,6 @@ impl Message for Event {
                 w.i32(y);
                 w.u32(u32::from(visible));
                 w.u32(shape_id);
-                written = 4 * 4;
             }
             Self::Textures {
                 generation,
@@ -500,55 +655,66 @@ impl Message for Event {
             } => {
                 w.u32(generation);
                 w.u32(format);
-                w.u32(adapter_luid.low);
-                w.i32(adapter_luid.high);
-                for name in names {
-                    for unit in name {
-                        w.u16(unit);
-                    }
+                w.bytes(&luid_bytes(adapter_luid));
+                for unit in names.iter().flatten() {
+                    w.u16(*unit);
                 }
-                written = Self::SIZE - 12;
             }
-            Self::Gone { reason, .. } => {
-                w.u32(reason);
-                written = 4;
+            Self::Gone { reason, .. } => w.u32(reason),
+            Self::Arrived {
+                adapter_luid,
+                target_id,
+                ..
+            } => {
+                w.bytes(&luid_bytes(adapter_luid));
+                w.u32(target_id);
             }
             Self::Unknown { .. } => {}
         }
-        for _ in written..Self::SIZE - 12 {
-            w.bytes(&[0]);
-        }
+        body
+    }
+}
+
+impl Message for Event {
+    const MIN_SIZE: usize = EVENT_HEADER + EVENT_BODY;
+    const SIZE: usize = EVENT_HEADER + EVENT_BODY;
+
+    fn write_fields(&self, w: &mut Writer<'_>) {
+        w.u32(self.kind());
+        w.u32(self.monitor());
+        // reserved
+        w.u32(0);
+        w.bytes(&self.body());
     }
 
     fn read_fields(r: &mut Reader<'_>) -> Self {
         let kind = r.u32();
         let monitor = r.u32();
+        let _reserved = r.u32();
+        let body: [u8; EVENT_BODY] = r.array();
+        let mut b = Reader::new(&body);
         match kind {
             EVENT_FRAME => Self::Frame {
                 monitor,
-                slot: r.u32(),
-                number: r.u64(),
-                qpc: r.u64(),
+                generation: b.u32(),
+                slot: b.u32(),
+                number: b.u64(),
+                qpc: b.u64(),
             },
             EVENT_CURSOR => Self::Cursor {
                 monitor,
-                x: r.i32(),
-                y: r.i32(),
-                visible: r.u32() != 0,
-                shape_id: r.u32(),
+                x: b.i32(),
+                y: b.i32(),
+                visible: b.u32() != 0,
+                shape_id: b.u32(),
             },
             EVENT_TEXTURES => {
-                let generation = r.u32();
-                let format = r.u32();
-                let adapter_luid = Luid {
-                    low: r.u32(),
-                    high: r.i32(),
-                };
+                let generation = b.u32();
+                let format = b.u32();
+                let adapter_luid = read_luid(&mut b);
                 let mut names = [[0; TEXTURE_NAME_MAX]; TEXTURE_RING];
-                for name in &mut names {
-                    for unit in name.iter_mut() {
-                        *unit = r.u16();
-                    }
+                for unit in names.iter_mut().flatten() {
+                    *unit = b.u16();
                 }
                 Self::Textures {
                     monitor,
@@ -560,7 +726,12 @@ impl Message for Event {
             }
             EVENT_GONE => Self::Gone {
                 monitor,
-                reason: r.u32(),
+                reason: b.u32(),
+            },
+            EVENT_ARRIVED => Self::Arrived {
+                monitor,
+                adapter_luid: read_luid(&mut b),
+                target_id: b.u32(),
             },
             kind => Self::Unknown { kind, monitor },
         }
@@ -568,194 +739,4 @@ impl Message for Event {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Error;
-
-    fn round_trip<M: Message + PartialEq + core::fmt::Debug>(m: &M) {
-        let mut buf = [0xAA; 1024];
-        let n = m.encode(&mut buf).unwrap();
-        assert_eq!(n, M::SIZE);
-        assert_eq!(
-            u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize,
-            M::SIZE
-        );
-        let (back, size) = M::decode(&buf[..n]).unwrap();
-        assert_eq!(&back, m);
-        assert_eq!(size, M::SIZE);
-    }
-
-    #[test]
-    fn every_structure_survives_the_wire() {
-        round_trip(&VersionReply {
-            interface_major: INTERFACE_MAJOR,
-            interface_minor: INTERFACE_MINOR,
-            driver_version: [0, 1, 2],
-            iddcx_version: 0x1A80,
-            max_monitors: 16,
-            features: FEATURE_HARDWARE_CURSOR | FEATURE_FRAMES,
-        });
-        round_trip(&AddRequest {
-            serial: 7,
-            width: 2560,
-            height: 1440,
-            refresh_mhz: 90_000,
-            flags: ADD_CURSOR_IN_FRAME,
-            name: MonitorName::new("Prostir-3").unwrap(),
-        });
-        round_trip(&AddReply {
-            monitor: 2,
-            adapter_luid: Luid {
-                low: 0x1234,
-                high: -1,
-            },
-            target_id: 257,
-        });
-        round_trip(&UpdateModeRequest {
-            monitor: 2,
-            width: 3840,
-            height: 2160,
-            refresh_mhz: 72_000,
-        });
-        round_trip(&RemoveRequest { monitor: 2 });
-        round_trip(&SetRenderAdapterRequest {
-            luid: Luid { low: 9, high: 0 },
-        });
-        round_trip(&CursorShapeRequest { monitor: 1, id: 4 });
-        round_trip(&CursorShapeReply {
-            id: 4,
-            kind: 2,
-            width: 32,
-            height: 32,
-            pitch: 128,
-            x_hot: 1,
-            y_hot: 2,
-        });
-    }
-
-    #[test]
-    fn every_event_survives_the_wire() {
-        let mut names = [[0; TEXTURE_NAME_MAX]; TEXTURE_RING];
-        for (i, name) in names.iter_mut().enumerate() {
-            for (unit, c) in name.iter_mut().zip("Prostir-0".encode_utf16()) {
-                *unit = c;
-            }
-            name[8] = u16::from(b'0') + u16::try_from(i).unwrap();
-        }
-        for e in [
-            Event::Frame {
-                monitor: 1,
-                slot: 2,
-                number: 3,
-                qpc: 4,
-            },
-            Event::Cursor {
-                monitor: 1,
-                x: -5,
-                y: 6,
-                visible: true,
-                shape_id: 7,
-            },
-            Event::Textures {
-                monitor: 1,
-                generation: 2,
-                format: 87,
-                adapter_luid: Luid { low: 3, high: 4 },
-                names,
-            },
-            Event::Gone {
-                monitor: 1,
-                reason: GONE_FAILED,
-            },
-            Event::Unknown {
-                kind: 99,
-                monitor: 1,
-            },
-        ] {
-            round_trip(&e);
-        }
-    }
-
-    #[test]
-    fn an_older_sender_reads_as_zeros_past_its_size() {
-        // An AddRequest from a version that had no flags and no name: 4 + 4 * 4 bytes.
-        let mut buf = [0; 64];
-        AddRequest {
-            serial: 7,
-            width: 1920,
-            height: 1080,
-            refresh_mhz: 60_000,
-            flags: 3,
-            name: MonitorName::new("x").unwrap(),
-        }
-        .encode(&mut buf)
-        .unwrap();
-        buf[..4].copy_from_slice(&20u32.to_le_bytes());
-        let (old, size) = AddRequest::decode(&buf[..20]).unwrap();
-        assert_eq!(size, 20);
-        assert_eq!(old.refresh_mhz, 60_000);
-        assert_eq!(old.flags, 0);
-        assert_eq!(old.name, MonitorName::default());
-    }
-
-    #[test]
-    fn a_newer_sender_has_its_extra_fields_skipped() {
-        let mut buf = [0; 64];
-        RemoveRequest { monitor: 5 }.encode(&mut buf).unwrap();
-        // A later RemoveRequest with a field appended.
-        buf[..4].copy_from_slice(&12u32.to_le_bytes());
-        buf[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        let (r, size) = RemoveRequest::decode(&buf[..12]).unwrap();
-        assert_eq!(r, RemoveRequest { monitor: 5 });
-        assert_eq!(size, 12);
-    }
-
-    #[test]
-    fn bad_bytes_are_refused() {
-        assert_eq!(RemoveRequest::decode(&[8, 0]), Err(Error::TooShort));
-        assert_eq!(RemoveRequest::decode(&[3, 0, 0, 0]), Err(Error::BadSize));
-        assert_eq!(
-            RemoveRequest::decode(&[16, 0, 0, 0, 1, 0, 0, 0]),
-            Err(Error::TooShort)
-        );
-        let mut small = [0; 7];
-        assert_eq!(
-            RemoveRequest { monitor: 1 }.encode(&mut small),
-            Err(Error::BufferTooSmall { needed: 8 })
-        );
-    }
-
-    #[test]
-    fn names_are_short_printable_ascii() {
-        assert_eq!(
-            MonitorName::new("Prostir-10").unwrap().as_bytes(),
-            b"Prostir-10"
-        );
-        assert_eq!(
-            MonitorName::new("Thirteen-char").unwrap().as_bytes(),
-            b"Thirteen-char"
-        );
-        assert!(MonitorName::new("Fourteen-chars").is_none());
-        assert!(MonitorName::new("Простір").is_none());
-        assert!(MonitorName::new("tab\there").is_none());
-    }
-
-    #[test]
-    fn calls_have_distinct_codes() {
-        let codes = [
-            IOCTL_VERSION,
-            IOCTL_ADD,
-            IOCTL_UPDATE_MODE,
-            IOCTL_REMOVE,
-            IOCTL_SET_RENDER_ADAPTER,
-            IOCTL_WAIT_EVENT,
-            IOCTL_CURSOR_SHAPE,
-        ];
-        for (i, a) in codes.iter().enumerate() {
-            for b in &codes[i + 1..] {
-                assert_ne!(a, b);
-            }
-        }
-        assert_eq!(IOCTL_VERSION, 0x0022_2000);
-    }
-}
+mod tests;

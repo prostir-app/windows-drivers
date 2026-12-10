@@ -2,10 +2,12 @@
 //! is (the serial number, from the program's screen id, so Windows remembers each
 //! monitor's place and scale) and its one mode.
 //!
-//! A mode that a detailed timing of the base block cannot hold (wider or taller than
-//! 4095 pixels, or a pixel clock above 655.35 MHz) goes into a DisplayID 1.3
-//! extension block as its preferred timing; the base block then carries 1920 x 1080
-//! at 60 Hz for readers that know no DisplayID.
+//! The timing is VESA CVT 1.2 reduced blanking version 2 (CVT-RB v2), with the pixel
+//! clock rounded down to the EDID's 10 kHz step. A mode that a detailed timing of the
+//! base block cannot hold (wider or taller than 4095 pixels, a pixel clock above
+//! 655.35 MHz, or a vertical front porch above 63 lines, which high refresh rates
+//! need) goes into a DisplayID 1.3 extension block as its preferred timing; the base
+//! block then carries 1920 x 1080 at 60 Hz for readers that know no DisplayID.
 //!
 //! Pure Rust without `std`: built and tested on any OS.
 
@@ -54,17 +56,21 @@ pub enum Error {
     BadName,
 }
 
-/// Horizontal blanking, in pixels: front porch, sync and back porch (CVT reduced
-/// blanking, version 2).
+// CVT-RB v2 (VESA CVT 1.2). Nothing here comes from version 1.
+
+/// Horizontal front porch, in pixels.
 const H_FRONT: u32 = 8;
+/// Horizontal sync, in pixels.
 const H_SYNC: u32 = 32;
+/// Horizontal blanking, in pixels: front porch, sync and a back porch of 40.
 const H_BLANK: u32 = 80;
-/// Vertical front porch and sync, in lines; the back porch takes the rest of the
-/// blanking, at least `V_BACK_MIN`.
-const V_FRONT: u32 = 3;
-const V_SYNC: u32 = 5;
-const V_BACK_MIN: u32 = 6;
-/// Vertical blanking lasts at least this long, as in CVT reduced blanking.
+/// Vertical sync, in lines.
+const V_SYNC: u32 = 8;
+/// Vertical back porch, in lines.
+const V_BACK: u32 = 6;
+/// The least vertical front porch, in lines; it takes the rest of the blanking.
+const V_FRONT_MIN: u32 = 1;
+/// Vertical blanking lasts at least this long (`RB_MIN_V_BLANK`, 460 us).
 const MIN_V_BLANK_NS: u64 = 460_000;
 
 /// A mode's full timing: what a display cable would carry. A virtual monitor has no
@@ -104,29 +110,30 @@ impl Timing {
         }
         let rate = u128::from(mode.refresh_mhz);
         let lines = u128::from(mode.height);
-        // Blanking lines n must last MIN_V_BLANK_NS of a frame of (height + n) lines:
-        // n >= MIN_V_BLANK_NS * rate / 1e12 * (height + n).
+        // CVT-RB v2: H_PERIOD = (1 / rate - RB_MIN_V_BLANK) / lines, and
+        // VBI_LINES = floor(RB_MIN_V_BLANK / H_PERIOD) + 1. With f the part of a frame
+        // that RB_MIN_V_BLANK takes (MIN_V_BLANK_NS * rate / 1e12, rate in mHz), that
+        // is floor(f * lines / (1 - f)) + 1, here in integers.
         let per_frame = u128::from(MIN_V_BLANK_NS) * rate;
         let den = 1_000_000_000_000u128
             .checked_sub(per_frame)
             .filter(|&d| d > 0)
             .ok_or(Error::TooLarge)?;
-        let v_blank = (per_frame * lines)
-            .div_ceil(den)
-            .max(u128::from(V_FRONT + V_SYNC + V_BACK_MIN));
+        let v_blank = (per_frame * lines / den + 1).max(u128::from(V_FRONT_MIN + V_SYNC + V_BACK));
+        let v_blank = u32::try_from(v_blank).map_err(|_| Error::TooLarge)?;
         let h_total = u128::from(mode.width) + u128::from(H_BLANK);
-        let v_total = lines + v_blank;
-        // Hz = h_total * v_total * rate / 1000; in 10 kHz units, rounded.
-        let clock = (h_total * v_total * rate + 5_000_000) / 10_000_000;
+        let v_total = lines + u128::from(v_blank);
+        // Hz = h_total * v_total * rate / 1000; in 10 kHz units, rounded down.
+        let clock = h_total * v_total * rate / 10_000_000;
         Ok(Self {
             h_active: mode.width,
             h_front: H_FRONT,
             h_sync: H_SYNC,
             h_blank: H_BLANK,
             v_active: mode.height,
-            v_front: V_FRONT,
+            v_front: v_blank.saturating_sub(V_SYNC + V_BACK),
             v_sync: V_SYNC,
-            v_blank: u32::try_from(v_blank).map_err(|_| Error::TooLarge)?,
+            v_blank,
             clock_10khz: u32::try_from(clock.max(1)).map_err(|_| Error::TooLarge)?,
         })
     }
@@ -137,6 +144,10 @@ impl Timing {
             && self.v_active <= 0xFFF
             && self.h_blank <= 0xFFF
             && self.v_blank <= 0xFFF
+            && self.h_front <= 0x3FF
+            && self.h_sync <= 0x3FF
+            && self.v_front <= 0x3F
+            && self.v_sync <= 0x3F
             && self.clock_10khz <= 0xFFFF;
         if !fits {
             return None;
@@ -158,8 +169,9 @@ impl Timing {
             | ((((self.h_sync >> 8) & 3) as u8) << 4)
             | ((((self.v_front >> 4) & 3) as u8) << 2)
             | (((self.v_sync >> 4) & 3) as u8);
-        // Image size unknown (0 mm), no borders; digital separate sync, both positive.
-        d[17] = 0x1E;
+        // Image size unknown (0 mm), no borders; digital separate sync, horizontal
+        // positive and vertical negative, which marks reduced blanking in CVT.
+        d[17] = 0x1A;
         Some(d)
     }
 
@@ -167,6 +179,7 @@ impl Timing {
     fn displayid_timing(&self) -> Option<[u8; 20]> {
         let field = |v: u32| u16::try_from(v.checked_sub(1)?).ok();
         let clock = self.clock_10khz.checked_sub(1).filter(|&c| c < 1 << 24)?;
+        // Bit 15 of a sync offset: positive polarity (horizontal only, as above).
         let positive = 0x8000;
         let mut d = [0; 20];
         d[0..3].copy_from_slice(&clock.to_le_bytes()[..3]);
@@ -179,7 +192,7 @@ impl Timing {
             field(self.h_sync)?,
             field(self.v_active)?,
             field(self.v_blank)?,
-            field(self.v_front).filter(|&v| v < positive)? | positive,
+            field(self.v_front).filter(|&v| v < positive)?,
             field(self.v_sync)?,
         ];
         for (i, f) in fields.iter().enumerate() {
@@ -396,14 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn the_blanking_matches_cvt_reduced_blanking() {
-        // CVT-RB v2 gives 1080p60 a frame of 1111 lines.
-        let t = Timing::for_mode(FHD60).unwrap();
-        assert_eq!(t.v_active + t.v_blank, 1111);
-        assert_eq!(t.h_active + t.h_blank, 2000);
-    }
-
-    #[test]
     fn name_and_serial_are_in_text_descriptors() {
         let e = build(42, b"Prostir-10", FHD60).unwrap();
         let b = e.as_bytes();
@@ -521,5 +526,195 @@ mod tests {
             chromaticity(SRGB),
             [0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54]
         );
+    }
+}
+
+/// Golden EDIDs, pinned byte for byte, and the timing checked against CVT-RB v2.
+#[cfg(test)]
+mod golden {
+    extern crate std;
+
+    use super::*;
+
+    /// 1920 x 1080 at 60 Hz: one block.
+    const FHD60: [u8; 128] = [
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x42, 0x72, 0x01, 0x00, 0x07, 0x00, 0x00,
+        0x00, 0x00, 0x24, 0x01, 0x04, 0xA0, 0x00, 0x00, 0x78, 0x06, 0xEE, 0x91, 0xA3, 0x54, 0x4C,
+        0x99, 0x26, 0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x14, 0x34, 0x80, 0x50, 0x70, 0x38,
+        0x1F, 0x40, 0x08, 0x20, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00,
+        0xFC, 0x00, 0x50, 0x72, 0x6F, 0x73, 0x74, 0x69, 0x72, 0x2D, 0x31, 0x0A, 0x20, 0x20, 0x20,
+        0x00, 0x00, 0x00, 0xFF, 0x00, 0x37, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDB,
+    ];
+
+    /// 3840 x 2160 at 60 Hz: still one block.
+    const UHD60: [u8; 128] = [
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x42, 0x72, 0x01, 0x00, 0x07, 0x00, 0x00,
+        0x00, 0x00, 0x24, 0x01, 0x04, 0xA0, 0x00, 0x00, 0x78, 0x06, 0xEE, 0x91, 0xA3, 0x54, 0x4C,
+        0x99, 0x26, 0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x25, 0xCC, 0x00, 0x50, 0xF0, 0x70,
+        0x3E, 0x80, 0x08, 0x20, 0x08, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00,
+        0xFC, 0x00, 0x50, 0x72, 0x6F, 0x73, 0x74, 0x69, 0x72, 0x2D, 0x31, 0x0A, 0x20, 0x20, 0x20,
+        0x00, 0x00, 0x00, 0xFF, 0x00, 0x37, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA3,
+    ];
+
+    /// 2560 x 1440 at 144 Hz: a front porch of 89 lines, so DisplayID.
+    const QHD144: [u8; 256] = [
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x42, 0x72, 0x01, 0x00, 0x07, 0x00, 0x00,
+        0x00, 0x00, 0x24, 0x01, 0x04, 0xA0, 0x00, 0x00, 0x78, 0x06, 0xEE, 0x91, 0xA3, 0x54, 0x4C,
+        0x99, 0x26, 0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x14, 0x34, 0x80, 0x50, 0x70, 0x38,
+        0x1F, 0x40, 0x08, 0x20, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00,
+        0xFC, 0x00, 0x50, 0x72, 0x6F, 0x73, 0x74, 0x69, 0x72, 0x2D, 0x31, 0x0A, 0x20, 0x20, 0x20,
+        0x00, 0x00, 0x00, 0xFF, 0x00, 0x37, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xDA, 0x70, 0x13, 0x17, 0x00, 0x00, 0x03, 0x00,
+        0x14, 0x21, 0xE5, 0x00, 0x88, 0xFF, 0x09, 0x4F, 0x00, 0x07, 0x80, 0x1F, 0x00, 0x9F, 0x05,
+        0x66, 0x00, 0x58, 0x00, 0x07, 0x00, 0xCB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x90,
+    ];
+
+    /// 5120 x 1440 at 60 Hz: wider than 4095, so DisplayID.
+    const WIDE60: [u8; 256] = [
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x42, 0x72, 0x01, 0x00, 0x07, 0x00, 0x00,
+        0x00, 0x00, 0x24, 0x01, 0x04, 0xA0, 0x00, 0x00, 0x78, 0x06, 0xEE, 0x91, 0xA3, 0x54, 0x4C,
+        0x99, 0x26, 0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x14, 0x34, 0x80, 0x50, 0x70, 0x38,
+        0x1F, 0x40, 0x08, 0x20, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00,
+        0xFC, 0x00, 0x50, 0x72, 0x6F, 0x73, 0x74, 0x69, 0x72, 0x2D, 0x31, 0x0A, 0x20, 0x20, 0x20,
+        0x00, 0x00, 0x00, 0xFF, 0x00, 0x37, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xDA, 0x70, 0x13, 0x17, 0x00, 0x00, 0x03, 0x00,
+        0x14, 0x7E, 0xB4, 0x00, 0x88, 0xFF, 0x13, 0x4F, 0x00, 0x07, 0x80, 0x1F, 0x00, 0x9F, 0x05,
+        0x28, 0x00, 0x1A, 0x00, 0x07, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x90,
+    ];
+
+    fn edid(width: u32, height: u32, refresh_mhz: u32) -> Edid {
+        build(
+            7,
+            b"Prostir-1",
+            Mode {
+                width,
+                height,
+                refresh_mhz,
+            },
+        )
+        .unwrap()
+    }
+
+    fn sums_to_zero(block: &[u8]) -> bool {
+        block.iter().fold(0u8, |s, &b| s.wrapping_add(b)) == 0
+    }
+
+    #[test]
+    fn golden_edids() {
+        for (bytes, (w, h, r)) in [
+            (&FHD60[..], (1920, 1080, 60_000)),
+            (&UHD60[..], (3840, 2160, 60_000)),
+            (&QHD144[..], (2560, 1440, 144_000)),
+            (&WIDE60[..], (5120, 1440, 60_000)),
+        ] {
+            assert_eq!(edid(w, h, r).as_bytes(), bytes, "{w}x{h}@{r}");
+            for block in bytes.chunks(128) {
+                assert!(sums_to_zero(block), "{w}x{h}@{r}: checksum");
+            }
+        }
+        // DisplayID's own section checksum: header, 23 bytes of data and itself.
+        for ext in [&QHD144[128..], &WIDE60[128..]] {
+            assert!(sums_to_zero(&ext[1..29]));
+        }
+    }
+
+    /// CVT-RB v2 as VESA CVT 1.2 computes it, step by step in floating point: the
+    /// total pixels and lines, the vertical front porch, and the clock rounded down to
+    /// CVT's 1 kHz step, then to EDID's 10 kHz.
+    fn cvt_rb2(width: u32, height: u32, hz: f64) -> (u32, u32, u32, u32) {
+        const RB_MIN_V_BLANK: f64 = 460.0; // us
+        const RB_V_FPORCH: u32 = 1;
+        const V_SYNC_RND: u32 = 8;
+        const RB_MIN_V_BPORCH: u32 = 6;
+        const RB_H_BLANK: u32 = 80;
+        let h_period = (1_000_000.0 / hz - RB_MIN_V_BLANK) / f64::from(height);
+        let vbi_lines = (RB_MIN_V_BLANK / h_period).floor() as u32 + 1;
+        let act_vbi_lines = vbi_lines.max(RB_V_FPORCH + V_SYNC_RND + RB_MIN_V_BPORCH);
+        let v_front = act_vbi_lines - V_SYNC_RND - RB_MIN_V_BPORCH;
+        let total_v_lines = height + act_vbi_lines;
+        let total_pixels = width + RB_H_BLANK;
+        let khz = (hz * f64::from(total_v_lines) * f64::from(total_pixels) / 1000.0).floor();
+        (
+            total_pixels,
+            total_v_lines,
+            v_front,
+            (khz / 10.0).floor() as u32,
+        )
+    }
+
+    #[test]
+    fn the_timing_is_cvt_rb_v2() {
+        for width in [640, 1280, 1920, 2560, 3440, 3840, 5120, 7680] {
+            for height in [480, 720, 1080, 1440, 1600, 2160, 4320] {
+                for hz in [24, 30, 50, 60, 72, 75, 90, 120, 144, 165, 240] {
+                    let t = Timing::for_mode(Mode {
+                        width,
+                        height,
+                        refresh_mhz: hz * 1000,
+                    })
+                    .unwrap();
+                    let (h_total, v_total, v_front, clock) = cvt_rb2(width, height, f64::from(hz));
+                    let at = std::format!("{width}x{height}@{hz}");
+                    assert_eq!(t.h_active + t.h_blank, h_total, "{at}");
+                    assert_eq!(t.v_active + t.v_blank, v_total, "{at}");
+                    assert_eq!((t.h_front, t.h_sync), (8, 32), "{at}");
+                    assert_eq!((t.v_front, t.v_sync), (v_front, 8), "{at}");
+                    assert_eq!(t.v_blank - t.v_front - t.v_sync, 6, "{at}: back porch");
+                    assert_eq!(t.clock_10khz, clock, "{at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn published_cvt_rb_v2_modes() {
+        // 1920 x 1080 at 60 Hz: 133.320 MHz, 2000 x 1111, front porch 17.
+        let t = Timing::for_mode(Mode {
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+        })
+        .unwrap();
+        assert_eq!(
+            (t.h_active + t.h_blank, t.v_active + t.v_blank),
+            (2000, 1111)
+        );
+        assert_eq!((t.v_front, t.clock_10khz), (17, 13_332));
+        // 3840 x 2160 at 60 Hz: 522.614 MHz, 3920 x 2222.
+        let t = Timing::for_mode(Mode {
+            width: 3840,
+            height: 2160,
+            refresh_mhz: 60_000,
+        })
+        .unwrap();
+        assert_eq!(
+            (t.h_active + t.h_blank, t.v_active + t.v_blank),
+            (3920, 2222)
+        );
+        assert_eq!(t.clock_10khz, 52_261);
     }
 }

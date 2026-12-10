@@ -58,7 +58,9 @@ green" only after every job has passed.
 4. **No panic crosses FFI.** Code reachable from `DriverEntry`, a WDF or IddCx callback
    or a frame thread does not panic: no `unwrap`, `expect`, `panic!`, unchecked indexing
    or overflowing arithmetic. Return an `NTSTATUS` or `HRESULT`. Callbacks are
-   `extern "system"`. `panic = "abort"` is a backstop, not error handling.
+   `extern "C"`, the ABI of the bindgen types (the same as `"system"` on x64 and
+   ARM64; ARCHITECTURE.md, section 3). `panic = "abort"` is a backstop, not error
+   handling.
 5. **Every input from user mode is validated against the buffer length** before a byte
    is read: the length WDF gives, then the structure's `size` field, then each field's
    range. Nothing is allocated from a length the program sent. Decoding arbitrary bytes

@@ -1,5 +1,13 @@
 //! IddCx's callbacks and the handle cleanup. Stubs for now: each says what it will do
 //! and which issue does it.
+//!
+//! Every callback is `extern "C"`, the ABI of the function pointer types that bindgen
+//! makes from the WDK's headers (`wdk-sys` for WDF, `build.rs` for IddCx): Rust does
+//! not convert an `extern "system"` function to an `extern "C"` pointer. On x64 and
+//! ARM64, the driver's only targets, the two are the same calling convention: the
+//! headers' `__stdcall` (`NTAPI`) exists only on 32-bit x86, so clang drops it. No
+//! callback may panic: each returns an `NTSTATUS`, except `file_cleanup`, which
+//! returns nothing.
 
 use wdk_sys::{NTSTATUS, STATUS_NOT_IMPLEMENTED, WDFFILEOBJECT};
 
