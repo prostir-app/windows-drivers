@@ -18,9 +18,11 @@ on:
   pull_request_target:
     types: [opened, edited, reopened, closed]
   # A different minute from prostir's and the other repositories' daily passes, so that
-  # they do not write to the shared board at the same time.
+  # they do not write to the shared board at the same time. GitHub's cron is UTC only:
+  # 09:20 in Kyiv in winter (UTC+2), 10:20 in summer. Off the full hour, when GitHub
+  # delays scheduled runs.
   schedule:
-    - cron: "11 5 * * *"
+    - cron: "20 7 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -40,7 +42,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: prostir-app/prostir/.github/workflows/claims.yml@34896c96251ebe905d677aebd44dfa5f65a9c5f1 # claims-org (prostir #675); moves to dev/0.2.0's merge commit
+    uses: prostir-app/prostir/.github/workflows/claims.yml@13827e6380dd59961020b48fe165fdd65bf300d4 # claims-org (prostir #675); moves to dev/0.2.0's merge commit
     with:
       # False on a scheduled run, which therefore changes things.
       dry_run: ${{ inputs.dry_run == true }}
