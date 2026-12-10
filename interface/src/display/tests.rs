@@ -556,6 +556,18 @@ fn an_older_sender_reads_as_zeros_past_its_size() {
 }
 
 #[test]
+fn a_field_the_size_cuts_reads_as_zero() {
+    // A size of 12 ends inside the appended u64: the 1.0 field is read, the cut one is
+    // zero, not its first bytes.
+    let mut buf = [0xFF; 32];
+    buf[..4].copy_from_slice(&12u32.to_le_bytes());
+    buf[4..8].copy_from_slice(&5u32.to_le_bytes());
+    let (m, size) = Later::decode(&buf).unwrap();
+    assert_eq!(m, Later { old: 5, new: 0 });
+    assert_eq!(size, 12);
+}
+
+#[test]
 fn a_newer_sender_has_its_extra_fields_skipped() {
     let mut buf = [0; 64];
     RemoveRequest { monitor: 5 }.encode(&mut buf).unwrap();

@@ -201,15 +201,17 @@ impl<'a> Reader<'a> {
         Self { bytes, at: 0 }
     }
 
-    /// Reads `N` raw bytes.
+    /// Reads `N` raw bytes as one field. A field the bytes do not hold whole (the
+    /// sender's size ends before it, or inside it) reads as zero.
     pub fn array<const N: usize>(&mut self) -> [u8; N] {
-        let mut v = [0; N];
-        let rest = self.bytes.get(self.at..).unwrap_or_default();
-        let n = rest.len().min(N);
-        if let (Some(to), Some(from)) = (v.get_mut(..n), rest.get(..n)) {
-            to.copy_from_slice(from);
-        }
-        self.at = self.at.saturating_add(N);
+        let end = self.at.saturating_add(N);
+        let v = self
+            .bytes
+            .get(self.at..end)
+            .and_then(|b| b.first_chunk::<N>())
+            .copied()
+            .unwrap_or([0; N]);
+        self.at = end;
         v
     }
 
