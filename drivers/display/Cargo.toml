@@ -21,7 +21,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 prostir-driver-interface.workspace = true
-prostir-display-edid.workspace = true
+# `prostir-display-edid` joins when monitors are made (prostir-app/prostir#470).
 wdk-sys.workspace = true
 
 [build-dependencies]

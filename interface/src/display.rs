@@ -381,6 +381,10 @@ pub const GONE_FAILED: u32 = 1;
 pub const TEXTURE_NAME_MAX: usize = 64;
 
 /// What [`IOCTL_WAIT_EVENT`] answers.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one event at a time, no allocator in no_std"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A new frame is in texture `slot`; the program holds the texture's keyed mutex
