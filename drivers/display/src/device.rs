@@ -7,19 +7,22 @@
 //! - Each monitor's context owns a [`Monitor`]: its mode, for IddCx's mode callbacks,
 //!   behind a lock of its own, and its EDID, which IddCx reads back.
 
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use prostir_display_core::{Arrival, Driver, Idd, Mode, NewMonitor, Signal, Timing, listed_timing};
+use prostir_display_core::{
+    Arrival, Driver, HandleId, Idd, Mode, NewMonitor, Signal, Timing, listed_timing,
+};
 use prostir_driver_interface::{Luid, Status};
 use wdk_sys::{
     DISPLAYCONFIG_2DREGION, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_SCANLINE_ORDERING,
     DISPLAYCONFIG_TARGET_MODE, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
-    DISPLAYCONFIG_VIDEO_SIGNAL_INFO, GUID, LUID, NT_SUCCESS, WDFDEVICE, WDFOBJECT,
-    call_unsafe_wdf_function_binding,
+    DISPLAYCONFIG_VIDEO_SIGNAL_INFO, GUID, LUID, NT_SUCCESS, WDFDEVICE, WDFOBJECT, WDFQUEUE,
+    WDFWORKITEM, call_unsafe_wdf_function_binding,
 };
 
 use crate::context::ContextType;
-use crate::frames::Drain;
+use crate::frames::{Drain, Owner};
 use crate::iddcx::{
     _IDDSTRUCTENUM, IDARG_IN_ADAPTERSETRENDERADAPTER, IDARG_IN_MONITORCREATE,
     IDARG_IN_SETSWAPCHAIN, IDARG_IN_UPDATEMODES, IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE,
@@ -104,6 +107,12 @@ pub unsafe fn adapter_driver<'a>(adapter: IDDCX_ADAPTER) -> Option<&'a ProstirDr
 
 /// What a monitor's WDF context holds.
 pub struct Monitor {
+    /// The driver's WDF device, whose driver gets the monitor's events.
+    device: WDFDEVICE,
+    /// The driver's id of the monitor.
+    id: u32,
+    /// Its `ADD_*` bits.
+    flags: u32,
     /// The timing it shows now, for `EvtIddCxMonitorQueryTargetModes`: one of the
     /// timings it listed ([`prostir_display_core::listed_timings`]).
     timing: Mutex<Timing>,
@@ -112,6 +121,12 @@ pub struct Monitor {
     /// The thread that drains the monitor's swap chain, while it has one.
     drain: Mutex<Option<Drain>>,
 }
+
+// SAFETY: the device handle is only passed on to the monitor's frame thread, which WDF
+// allows on any thread; the rest is `Send` and `Sync` by itself.
+unsafe impl Send for Monitor {}
+// SAFETY: as above; the mutable parts are behind locks.
+unsafe impl Sync for Monitor {}
 
 impl Monitor {
     /// The timing it shows now.
@@ -129,10 +144,16 @@ impl Monitor {
 
     /// Windows gave the monitor a swap chain: the old one's thread stops, a new one
     /// drains it.
-    pub fn assign(&self, args: &IDARG_IN_SETSWAPCHAIN) {
+    pub fn assign(&self, monitor: IDDCX_MONITOR, args: &IDARG_IN_SETSWAPCHAIN) {
         let mut drain = self.drain.lock().unwrap_or_else(PoisonError::into_inner);
         *drain = None;
-        *drain = Drain::start(args);
+        let owner = Owner {
+            device: self.device,
+            monitor,
+            id: self.id,
+            flags: self.flags,
+        };
+        *drain = Drain::start(args, owner);
     }
 
     /// Windows took the swap chain back: its thread stops.
@@ -233,8 +254,36 @@ pub fn target_mode(timing: &Timing) -> IDDCX_TARGET_MODE {
     }
 }
 
-/// Windows, through IddCx: the [`Idd`] of the driver.
-pub struct Windows;
+/// Windows, through IddCx: the [`Idd`] of the driver. It knows the device's objects
+/// once the device is made ([`Windows::attach`]).
+#[derive(Default)]
+pub struct Windows {
+    device: AtomicPtr<core::ffi::c_void>,
+    /// The manual queue where `WAIT_EVENT` calls wait (`ioctl.rs`).
+    waiting: AtomicPtr<core::ffi::c_void>,
+    /// The work item that runs [`Driver::sweep_sessions`].
+    sweep: AtomicPtr<core::ffi::c_void>,
+}
+
+impl Windows {
+    /// The device's objects, set once right after they are made, before the interface
+    /// opens.
+    pub fn attach(&self, device: WDFDEVICE, waiting: WDFQUEUE, sweep: WDFWORKITEM) {
+        self.device.store(device.cast(), Ordering::Release);
+        self.waiting.store(waiting.cast(), Ordering::Release);
+        self.sweep.store(sweep.cast(), Ordering::Release);
+    }
+
+    /// The device, once attached.
+    pub fn device(&self) -> WDFDEVICE {
+        self.device.load(Ordering::Acquire).cast()
+    }
+
+    /// The queue of waiting `WAIT_EVENT` calls, once attached.
+    pub fn waiting(&self) -> WDFQUEUE {
+        self.waiting.load(Ordering::Acquire).cast()
+    }
+}
 
 /// The adapter (`IDDCX_ADAPTER`).
 #[derive(Debug, Clone, Copy)]
@@ -261,6 +310,9 @@ impl Idd for Windows {
     ) -> Result<Arrival<MonitorHandle>, Status> {
         let timing = Timing::for_mode(new.mode).map_err(|_| Status::Unsuccessful)?;
         let state = Arc::new(Monitor {
+            device: self.device(),
+            id: new.id,
+            flags: new.flags,
             timing: Mutex::new(timing),
             edid: new.edid.into(),
             drain: Mutex::new(None),
@@ -388,5 +440,26 @@ impl Idd for Windows {
         let session = unsafe { wdk_sys::windows::WTSGetActiveConsoleSessionId() };
         // 0xFFFFFFFF: no session is attached to the console (it is switching).
         (session != u32::MAX).then_some(session)
+    }
+
+    fn wake(&self, handle: HandleId) {
+        let device = self.device();
+        if device.is_null() {
+            return;
+        }
+        // SAFETY: core calls this from a call or a callback of the live device, or from
+        // a frame thread, which ends before the device does.
+        if let Some(driver) = unsafe { driver(device) } {
+            crate::ioctl::deliver(driver, self.waiting(), handle);
+        }
+    }
+
+    fn session_left(&self) {
+        let sweep: WDFWORKITEM = self.sweep.load(Ordering::Acquire).cast();
+        if !sweep.is_null() {
+            // SAFETY: the work item is the device's child, alive as long as the device;
+            // enqueueing one already queued does nothing.
+            unsafe { call_unsafe_wdf_function_binding!(WdfWorkItemEnqueue, sweep) };
+        }
     }
 }

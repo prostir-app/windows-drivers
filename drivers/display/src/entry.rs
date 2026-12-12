@@ -1,12 +1,15 @@
 //! Loading the driver and making its device.
 
 use prostir_display_core::Driver;
-use prostir_driver_interface::display::INTERFACE_GUID;
+use prostir_driver_interface::display::{FEATURE_FRAMES, FEATURE_HARDWARE_CURSOR, INTERFACE_GUID};
 use wdk_sys::{
-    _WDF_FILEOBJECT_CLASS, _WDF_TRI_STATE, GUID, NT_SUCCESS, NTSTATUS, PCUNICODE_STRING,
+    _WDF_EXECUTION_LEVEL, _WDF_FILEOBJECT_CLASS, _WDF_IO_QUEUE_DISPATCH_TYPE,
+    _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, GUID, NT_SUCCESS, NTSTATUS, PCUNICODE_STRING,
     PDRIVER_OBJECT, PWDFDEVICE_INIT, STATUS_INSUFFICIENT_RESOURCES, STATUS_NOT_SUPPORTED, ULONG,
-    WDF_DRIVER_CONFIG, WDF_FILEOBJECT_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES,
-    WDF_PNPPOWER_EVENT_CALLBACKS, WDFDEVICE, WDFDRIVER, call_unsafe_wdf_function_binding,
+    WDF_DRIVER_CONFIG, WDF_FILEOBJECT_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
+    WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES, WDF_PNPPOWER_EVENT_CALLBACKS,
+    WDF_WORKITEM_CONFIG, WDFDEVICE, WDFDRIVER, WDFQUEUE, WDFWORKITEM,
+    call_unsafe_wdf_function_binding,
 };
 
 use crate::callbacks;
@@ -111,11 +114,21 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
     if !NT_SUCCESS(status) {
         return status;
     }
-    // No feature yet: frames and the cursor come with #4.
-    let driver = Box::new(Driver::new(Windows, 0));
+    let driver = Box::new(Driver::new(
+        Windows::default(),
+        FEATURE_FRAMES | FEATURE_HARDWARE_CURSOR,
+    ));
     // SAFETY: the device was just made with `DEVICE_CONTEXT`; no callback ran yet.
     if !unsafe { device::set_driver(device, driver) } {
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let (waiting, sweep) = match (waiting_queue(device), sweep_work_item(device)) {
+        (Ok(waiting), Ok(sweep)) => (waiting, sweep),
+        (Err(status), _) | (_, Err(status)) => return status,
+    };
+    // SAFETY: the device was just made and its driver set above.
+    if let Some(driver) = unsafe { device::driver(device) } {
+        driver.idd().attach(device, waiting, sweep);
     }
 
     let guid = GUID {
@@ -139,4 +152,65 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
 
     // SAFETY: `device` was made with `init` set up by `IddCxDeviceInitConfig`.
     unsafe { call_iddcx!(IddCxDeviceInitialize, device) }
+}
+
+/// The queue where `WAIT_EVENT` calls wait for an event: manual, so that the driver
+/// takes them out itself, and not power managed, so that they stay while the device
+/// sleeps. WDF cancels a call there when its handle closes or its process ends.
+fn waiting_queue(device: WDFDEVICE) -> Result<WDFQUEUE, NTSTATUS> {
+    let mut config = WDF_IO_QUEUE_CONFIG {
+        Size: size_of::<WDF_IO_QUEUE_CONFIG>() as ULONG,
+        DispatchType: _WDF_IO_QUEUE_DISPATCH_TYPE::WdfIoQueueDispatchManual,
+        PowerManaged: _WDF_TRI_STATE::WdfFalse,
+        EvtIoCanceledOnQueue: Some(ioctl::wait_cancelled),
+        ..WDF_IO_QUEUE_CONFIG::default()
+    };
+    let mut queue: WDFQUEUE = WDF_NO_HANDLE.cast();
+    // SAFETY: the device was just made; no attributes; `queue` receives the queue.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfIoQueueCreate,
+            device,
+            &mut config,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &mut queue,
+        )
+    };
+    if NT_SUCCESS(status) {
+        Ok(queue)
+    } else {
+        Err(status)
+    }
+}
+
+/// The work item that removes the monitors of a session that left the console.
+fn sweep_work_item(device: WDFDEVICE) -> Result<WDFWORKITEM, NTSTATUS> {
+    let mut config = WDF_WORKITEM_CONFIG {
+        Size: size_of::<WDF_WORKITEM_CONFIG>() as ULONG,
+        EvtWorkItemFunc: Some(callbacks::sweep_sessions),
+        AutomaticSerialization: 0,
+    };
+    let mut attributes = WDF_OBJECT_ATTRIBUTES {
+        Size: size_of::<WDF_OBJECT_ATTRIBUTES>() as ULONG,
+        ExecutionLevel: _WDF_EXECUTION_LEVEL::WdfExecutionLevelInheritFromParent,
+        SynchronizationScope: _WDF_SYNCHRONIZATION_SCOPE::WdfSynchronizationScopeInheritFromParent,
+        ParentObject: device.cast(),
+        ..WDF_OBJECT_ATTRIBUTES::default()
+    };
+    let mut work: WDFWORKITEM = WDF_NO_HANDLE.cast();
+    // SAFETY: the device was just made; the attributes name it as the parent; `work`
+    // receives the work item.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfWorkItemCreate,
+            &mut config,
+            &mut attributes,
+            &mut work
+        )
+    };
+    if NT_SUCCESS(status) {
+        Ok(work)
+    } else {
+        Err(status)
+    }
 }
