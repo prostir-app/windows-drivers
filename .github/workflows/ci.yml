@@ -133,12 +133,9 @@ jobs:
       - name: Driver, devcon
         shell: pwsh
         run: |
-          $devcon = Get-ChildItem $env:WDKContentRoot, 'C:\Program Files (x86)\Windows Kits\10\Tools' -Recurse -Filter devcon.exe -ErrorAction SilentlyContinue | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $devcon) {
-            winget install --id Microsoft.WindowsWDK.10.0.26100 --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Select-Object -Last 3
-            $devcon = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Tools' -Recurse -Filter devcon.exe -ErrorAction SilentlyContinue | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $devcon) { throw 'no devcon' }
+          # From the pinned WDK package (WDK_VERSION), nothing else.
+          $devcon = Get-ChildItem $env:WDKContentRoot -Recurse -Filter devcon.exe -ErrorAction SilentlyContinue | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $devcon) { throw "no devcon in $env:WDKContentRoot" }
           "devcon $devcon"
           "CI_DEVCON=$devcon" >> $env:GITHUB_ENV
       - name: Driver, install

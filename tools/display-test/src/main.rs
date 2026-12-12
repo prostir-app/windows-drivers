@@ -11,6 +11,8 @@
 //! prostir-display-test hold SERIAL    add a monitor and wait (to be ended from outside)
 //! ```
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(windows)]
 mod sys;
 #[cfg(windows)]

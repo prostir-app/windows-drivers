@@ -36,6 +36,8 @@ pub const INTERFACE_MINOR: u16 = 0;
 pub const WAIT_EVENT_MAX_PENDING: u32 = 8;
 /// Handles with a version, all users together.
 pub const MAX_HANDLES: u32 = 64;
+/// Handles with a version of one user.
+pub const MAX_HANDLES_PER_USER: u32 = 8;
 /// The narrowest monitor, in pixels.
 pub const MIN_WIDTH: u32 = 640;
 /// The lowest monitor, in pixels.

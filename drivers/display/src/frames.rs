@@ -205,9 +205,11 @@ impl Direct3D {
 #[derive(Clone, Copy)]
 struct Shared<T>(T);
 
-// SAFETY: event handles and IddCx's swap chain may be used from any thread; the thread
-// that drains the swap chain is the only one that calls IddCx with it.
-unsafe impl<T> Send for Shared<T> {}
+// SAFETY: an event handle may be used from any thread.
+unsafe impl Send for Shared<HANDLE> {}
+// SAFETY: IddCx's swap chain may be used from any thread; the thread that drains it is
+// the only one that calls IddCx with it.
+unsafe impl Send for Shared<IDDCX_SWAPCHAIN> {}
 
 /// The thread that drains one swap chain. Dropping it stops the thread and waits for
 /// it.

@@ -10,7 +10,7 @@ use wdk_sys::{
 };
 
 use crate::callbacks;
-use crate::device::{self, DEVICE_CONTEXT, Windows};
+use crate::device::{self, DEVICE_CONTEXT, FILE_CONTEXT, Windows};
 use crate::iddcx::{self, _IDDSTRUCTENUM, IDD_CX_CLIENT_CONFIG, call_iddcx};
 use crate::ioctl;
 
@@ -50,8 +50,8 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
     // Windows closes its handles and WDF calls `file_cleanup`.
     let mut files = WDF_FILEOBJECT_CONFIG {
         Size: size_of::<WDF_FILEOBJECT_CONFIG>() as ULONG,
-        EvtDeviceFileCreate: None,
-        EvtFileClose: None,
+        EvtDeviceFileCreate: Some(callbacks::file_create),
+        EvtFileClose: Some(callbacks::file_close),
         EvtFileCleanup: Some(callbacks::file_cleanup),
         AutoForwardCleanupClose: _WDF_TRI_STATE::WdfUseDefault,
         FileObjectClass: _WDF_FILEOBJECT_CLASS::WdfFileObjectWdfCannotUseFsContexts,
@@ -62,7 +62,7 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
             WdfDeviceInitSetFileObjectConfig,
             init,
             &mut files,
-            WDF_NO_OBJECT_ATTRIBUTES,
+            &mut FILE_CONTEXT.attributes(None),
         );
     }
 

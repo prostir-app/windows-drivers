@@ -12,7 +12,7 @@ use wdk_sys::{
 };
 
 use crate::caller::caller;
-use crate::device::{self, ProstirDriver};
+use crate::device::{self, FILE_CONTEXT, ProstirDriver};
 use crate::iddcx::{IDARG_OUT_GETVERSION, call_iddcx};
 
 // The interface crate's statuses are the Windows headers' (INTERFACE.md, section 10).
@@ -120,6 +120,18 @@ fn handle(request: WDFREQUEST) -> Result<HandleId, NTSTATUS> {
     }
 }
 
+/// Whether the call's handle was opened for writing (`callbacks::file_create`).
+fn writer(request: WDFREQUEST) -> bool {
+    // SAFETY: `request` is a live request WDF gave the driver, not completed.
+    let file = unsafe { call_unsafe_wdf_function_binding!(WdfRequestGetFileObject, request) };
+    if file.is_null() {
+        return false;
+    }
+    // SAFETY: the file object lives while its request does; only `file_create` writes
+    // its context, before any call on the handle.
+    !unsafe { FILE_CONTEXT.get(file.cast()) }.is_null()
+}
+
 /// The call's input bytes: what WDF gives, of any length (`decode` checks it).
 fn input<'a>(request: WDFREQUEST) -> Result<&'a [u8], NTSTATUS> {
     let mut buffer: PVOID = core::ptr::null_mut();
@@ -207,11 +219,13 @@ fn version(
     request: WDFREQUEST,
     input_length: usize,
 ) -> Result<usize, NTSTATUS> {
+    // Before the version is fixed: a call that fails changes nothing.
+    room::<VersionReply>(request)?;
     if input_length > 0 {
         let asked = read::<VersionRequest>(request)?;
         let handle = handle(request)?;
         driver
-            .version(handle, &asked, caller(request))
+            .version(handle, writer(request), &asked, caller(request))
             .map_err(|s| s.ntstatus())?;
     }
     let reply = VersionReply {

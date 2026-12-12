@@ -338,7 +338,10 @@ fn constants_match_interface_md() {
     );
     assert_eq!((GONE_FAILED, GONE_SESSION), (1, 2));
     assert_eq!((CURSOR_ALPHA, CURSOR_MASKED_COLOR), (1, 2));
-    assert_eq!((WAIT_EVENT_MAX_PENDING, MAX_HANDLES), (8, 64));
+    assert_eq!(
+        (WAIT_EVENT_MAX_PENDING, MAX_HANDLES, MAX_HANDLES_PER_USER),
+        (8, 64, 8)
+    );
     assert_eq!((MIN_WIDTH, MIN_HEIGHT, MAX_SIDE), (640, 480, 16384));
     assert_eq!((MIN_REFRESH_MHZ, MAX_REFRESH_MHZ), (1000, 500_000));
     assert_eq!(

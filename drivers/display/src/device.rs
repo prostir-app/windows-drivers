@@ -32,6 +32,9 @@ use crate::iddcx::{
 pub static DEVICE_CONTEXT: ContextType = ContextType::new(c"ProstirDevice", &DEVICE_CONTEXT);
 /// The adapter's context: its `WDFDEVICE`.
 pub static ADAPTER_CONTEXT: ContextType = ContextType::new(c"ProstirAdapter", &ADAPTER_CONTEXT);
+/// A handle's (file object's) context: non-null if it was opened for writing. No
+/// memory behind it.
+pub static FILE_CONTEXT: ContextType = ContextType::new(c"ProstirFile", &FILE_CONTEXT);
 /// A monitor's context: an `Arc<Monitor>`.
 pub static MONITOR_CONTEXT: ContextType = ContextType::new(c"ProstirMonitor", &MONITOR_CONTEXT);
 

@@ -12,6 +12,11 @@
 //! The order is always cell, then table. No callback from IddCx takes either lock, and
 //! the table lock is never held while calling [`Idd`].
 //!
+//! Power. Every call into [`Idd`] that uses the adapter or a monitor checks, under the
+//! table lock, that the adapter it was made on still runs, and counts itself in flight
+//! until it returns. [`Driver::adapter_stopped`] waits for that count to reach zero, so
+//! Windows never gets an adapter or a monitor it has already destroyed.
+//!
 //! Code here runs inside the driver's callbacks: it never panics.
 
 #![cfg_attr(
@@ -26,12 +31,13 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 pub use prostir_display_edid::{Mode, Timing};
 use prostir_driver_interface::display::{
     ADD_HDR10, AddReply, AddRequest, FEATURE_HDR10, INTERFACE_MAJOR, INTERFACE_MINOR, MAX_HANDLES,
-    MonitorName, RemoveRequest, SetRenderAdapterRequest, UpdateModeRequest, VersionRequest,
+    MAX_HANDLES_PER_USER, MonitorName, RemoveRequest, SetRenderAdapterRequest, UpdateModeRequest,
+    VersionRequest,
 };
 use prostir_driver_interface::{Guid, Luid, Message, Status};
 
@@ -174,6 +180,24 @@ pub struct Driver<I: Idd> {
     idd: I,
     features: u64,
     table: Mutex<Table<I::Adapter, I::Monitor>>,
+    /// Signalled when the last call in flight ends (`Table::in_flight`).
+    idle: Condvar,
+}
+
+/// A call into [`Idd`] on the running adapter: while one exists,
+/// [`Driver::adapter_stopped`] waits.
+struct InFlight<'a, I: Idd> {
+    driver: &'a Driver<I>,
+}
+
+impl<I: Idd> Drop for InFlight<'_, I> {
+    fn drop(&mut self) {
+        let mut t = lock(&self.driver.table);
+        t.in_flight = t.in_flight.saturating_sub(1);
+        if t.in_flight == 0 {
+            self.driver.idle.notify_all();
+        }
+    }
 }
 
 struct Table<A, M> {
@@ -187,6 +211,8 @@ struct Table<A, M> {
     monitors: Vec<Entry<M>>,
     /// The last monitor id given; ids are never 0 and never given twice.
     last_id: u32,
+    /// The calls into [`Idd`] that are running ([`InFlight`]).
+    in_flight: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -291,8 +317,22 @@ impl<I: Idd> Driver<I> {
                 handles: BTreeMap::new(),
                 monitors: Vec::with_capacity(MAX_MONITORS as usize),
                 last_id: 0,
+                in_flight: 0,
             }),
+            idle: Condvar::new(),
         }
+    }
+
+    /// Starts a call into Windows on the adapter of `generation`, if it still runs.
+    /// The table lock is held by the caller; the call itself is made after it lets go.
+    fn begin(
+        &self,
+        t: &mut Table<I::Adapter, I::Monitor>,
+        generation: u64,
+    ) -> Option<(I::Adapter, InFlight<'_, I>)> {
+        let adapter = t.adapter.filter(|_| t.generation == generation)?;
+        t.in_flight = t.in_flight.saturating_add(1);
+        Some((adapter, InFlight { driver: self }))
     }
 
     /// The `FEATURE_*` bits this driver offers.
@@ -318,23 +358,33 @@ impl<I: Idd> Driver<I> {
         }
     }
 
-    /// `VERSION` with a [`VersionRequest`]: the first one fixes the handle's version and
-    /// records its caller; later ones change nothing. The reply is the same either way.
+    /// `VERSION` with a [`VersionRequest`]: the first one on a handle opened for
+    /// writing fixes the handle's version and records its caller; later ones change
+    /// nothing. A handle opened for reading only gets no state: it can make no other
+    /// call. The reply is the same either way.
     ///
     /// # Errors
     ///
-    /// [`Status::QuotaExceeded`] when [`MAX_HANDLES`] handles already have a version.
+    /// [`Status::QuotaExceeded`] when [`MAX_HANDLES`] handles, or
+    /// [`MAX_HANDLES_PER_USER`] of the caller's user, already have a version.
     pub fn version(
         &self,
         handle: HandleId,
+        writer: bool,
         request: &VersionRequest,
         caller: Option<Caller>,
     ) -> Result<(), Status> {
         let mut t = lock(&self.table);
-        if t.handles.contains_key(&handle) {
+        if !writer || t.handles.contains_key(&handle) {
             return Ok(());
         }
-        if t.handles.len() >= MAX_HANDLES as usize {
+        let user = caller.as_ref().map(|c| c.user);
+        let users = t
+            .handles
+            .values()
+            .filter(|h| h.caller.as_ref().map(|c| c.user) == user)
+            .count();
+        if t.handles.len() >= MAX_HANDLES as usize || users >= MAX_HANDLES_PER_USER as usize {
             return Err(Status::QuotaExceeded);
         }
         t.handles.insert(
@@ -366,7 +416,7 @@ impl<I: Idd> Driver<I> {
             height: request.height,
             refresh_mhz: request.refresh_mhz,
         };
-        let (id, connector, edid, adapter, generation, cell) = {
+        let (id, connector, edid, generation, cell) = {
             let mut t = lock(&self.table);
             let state = t.usable(handle)?;
             request.validate()?;
@@ -376,7 +426,9 @@ impl<I: Idd> Driver<I> {
             let edid = prostir_display_edid::build(request.serial, request.name.as_bytes(), mode)
                 .map_err(|_| Status::InvalidParameter)?;
             self.gate(&state, caller)?;
-            let adapter = t.adapter.ok_or(Status::DeviceNotReady)?;
+            if t.adapter.is_none() {
+                return Err(Status::DeviceNotReady);
+            }
             if t.monitors.len() >= MAX_MONITORS as usize {
                 return Err(Status::QuotaExceeded);
             }
@@ -404,10 +456,25 @@ impl<I: Idd> Driver<I> {
                 made_on: generation,
                 cell: Arc::clone(&cell),
             });
-            (id, connector, edid, adapter, generation, cell)
+            (id, connector, edid, generation, cell)
         };
 
         let mut slot = lock(&cell);
+        let (adapter, flight) = {
+            let mut t = lock(&self.table);
+            let orphan = t.entry(id).is_none_or(|e| e.orphan);
+            match (orphan, self.begin(&mut t, generation)) {
+                (false, Some(started)) => started,
+                (orphan, _) => {
+                    t.monitors.retain(|e| e.id != id);
+                    return Err(if orphan {
+                        Status::Cancelled
+                    } else {
+                        Status::DeviceNotReady
+                    });
+                }
+            }
+        };
         let made = self.idd.create_monitor(
             adapter,
             &NewMonitor {
@@ -420,6 +487,7 @@ impl<I: Idd> Driver<I> {
                 flags: request.flags,
             },
         );
+        drop(flight);
         let mut t = lock(&self.table);
         let fresh = t.adapter.is_some() && t.generation == generation;
         let orphan = t.entry(id).is_none_or(|e| e.orphan);
@@ -438,12 +506,14 @@ impl<I: Idd> Driver<I> {
             Ok(arrival) => {
                 // The handle closed, or the adapter stopped, while Windows made it.
                 t.monitors.retain(|e| e.id != id);
+                let flight = self.begin(&mut t, generation);
                 drop(t);
-                if fresh {
-                    self.idd.depart(arrival.monitor);
-                    Err(Status::Cancelled)
-                } else {
-                    Err(Status::DeviceNotReady)
+                match flight {
+                    Some((_, _flight)) => {
+                        self.idd.depart(arrival.monitor);
+                        Err(Status::Cancelled)
+                    }
+                    None => Err(Status::DeviceNotReady),
                 }
             }
             Err(status) => {
@@ -478,30 +548,36 @@ impl<I: Idd> Driver<I> {
             let entry = t.owned(handle, request.monitor)?;
             prostir_display_edid::build(entry.serial, entry.name.as_bytes(), mode)
                 .map_err(|_| Status::InvalidParameter)?;
+            if entry.mode == mode {
+                return Ok(());
+            }
             let cell = Arc::clone(&entry.cell);
             t.current(request.monitor).ok_or(Status::DeviceNotReady)?;
             cell
         };
 
         let mut slot = lock(&cell);
-        let (monitor, adapter, generation, again) = {
-            let t = lock(&self.table);
-            let entry = t.entry(request.monitor).filter(|e| e.state == State::Live);
-            match (*slot, entry, t.current(request.monitor)) {
-                (Some(monitor), Some(e), Some(adapter)) => (
-                    monitor,
-                    adapter,
-                    t.generation,
-                    Again {
-                        id: e.id,
-                        serial: e.serial,
-                        connector: e.connector,
-                        name: e.name,
-                        flags: e.flags,
-                        mode: e.mode,
-                    },
-                ),
-                (_, Some(_), None) => return Err(Status::DeviceNotReady),
+        let (monitor, adapter, generation, again, flight) = {
+            let mut t = lock(&self.table);
+            let found = t
+                .entry(request.monitor)
+                .filter(|e| e.state == State::Live)
+                .map(|e| Again {
+                    id: e.id,
+                    serial: e.serial,
+                    connector: e.connector,
+                    name: e.name,
+                    flags: e.flags,
+                    mode: e.mode,
+                });
+            let current = t.current(request.monitor).is_some();
+            let generation = t.generation;
+            match (*slot, found, current) {
+                (Some(monitor), Some(again), true) => match self.begin(&mut t, generation) {
+                    Some((adapter, flight)) => (monitor, adapter, generation, again, flight),
+                    None => return Err(Status::DeviceNotReady),
+                },
+                (_, Some(_), false) => return Err(Status::DeviceNotReady),
                 _ => return Err(Status::NotFound),
             }
         };
@@ -521,6 +597,7 @@ impl<I: Idd> Driver<I> {
                 Err(_) => Err((None, status)),
             },
         };
+        drop(flight);
         let mut t = lock(&self.table);
         let (made, status) = match result {
             Ok(made) => (Some(made), Ok(())),
@@ -590,15 +667,16 @@ impl<I: Idd> Driver<I> {
         caller: Option<&Caller>,
         request: &SetRenderAdapterRequest,
     ) -> Result<(), Status> {
-        let adapter = {
+        let flight = {
             let mut t = lock(&self.table);
             let state = t.usable(handle)?;
             self.gate(&state, caller)?;
             t.render = request.luid;
-            t.adapter
+            let generation = t.generation;
+            self.begin(&mut t, generation)
         };
-        match adapter {
-            Some(adapter) => self.idd.set_render_adapter(adapter, request.luid),
+        match flight {
+            Some((adapter, _flight)) => self.idd.set_render_adapter(adapter, request.luid),
             None => Ok(()),
         }
     }
@@ -634,8 +712,12 @@ impl<I: Idd> Driver<I> {
     /// there, then from the table.
     fn depart(&self, id: u32, cell: &Mutex<Option<I::Monitor>>) {
         let mut slot = lock(cell);
-        let current = lock(&self.table).current(id).is_some();
-        if let Some(monitor) = slot.take().filter(|_| current) {
+        let flight = {
+            let mut t = lock(&self.table);
+            let generation = t.generation;
+            t.current(id).and_then(|_| self.begin(&mut t, generation))
+        };
+        if let (Some(monitor), Some(_flight)) = (slot.take(), flight) {
             self.idd.depart(monitor);
         }
         lock(&self.table).monitors.retain(|e| e.id != id);
@@ -655,26 +737,34 @@ impl<I: Idd> Driver<I> {
                 .filter(|e| e.state == State::Live)
                 .map(|e| e.id)
                 .collect();
-            (t.generation, t.render, again)
+            let generation = t.generation;
+            let render = (t.render != Luid::default())
+                .then(|| {
+                    self.begin(&mut t, generation)
+                        .map(|(_, flight)| (t.render, flight))
+                })
+                .flatten();
+            (generation, render, again)
         };
-        if render != Luid::default() {
+        if let Some((luid, _flight)) = render {
             // Only a preference: Windows may render elsewhere.
-            let _ = self.idd.set_render_adapter(adapter, render);
+            let _ = self.idd.set_render_adapter(adapter, luid);
         }
         for id in again {
-            self.make_again(id, adapter, generation);
+            self.make_again(id, generation);
         }
     }
 
-    fn make_again(&self, id: u32, adapter: I::Adapter, generation: u64) {
+    fn make_again(&self, id: u32, generation: u64) {
         let Some(cell) = lock(&self.table).entry(id).map(|e| Arc::clone(&e.cell)) else {
             return;
         };
         let mut slot = lock(&cell);
-        let Some(again) = ({
-            let t = lock(&self.table);
-            t.entry(id)
-                .filter(|e| e.state == State::Live && t.generation == generation)
+        let Some((again, adapter, flight)) = ({
+            let mut t = lock(&self.table);
+            let again = t
+                .entry(id)
+                .filter(|e| e.state == State::Live)
                 .map(|e| Again {
                     id,
                     serial: e.serial,
@@ -682,11 +772,16 @@ impl<I: Idd> Driver<I> {
                     name: e.name,
                     flags: e.flags,
                     mode: e.mode,
-                })
+                });
+            again.and_then(|again| {
+                self.begin(&mut t, generation)
+                    .map(|(adapter, flight)| (again, adapter, flight))
+            })
         }) else {
             return;
         };
         let made = self.create(adapter, &again);
+        drop(flight);
         let mut t = lock(&self.table);
         match made {
             Ok(arrival) => {
@@ -705,9 +800,21 @@ impl<I: Idd> Driver<I> {
     }
 
     /// The adapter stopped (`EvtDeviceD0Exit`): its monitors are gone from Windows, and
-    /// the table keeps them to make again when it starts.
+    /// the table keeps them to make again when it starts. Returns once every call into
+    /// Windows that started before has ended, since Windows destroys the adapter after.
     pub fn adapter_stopped(&self) {
-        lock(&self.table).adapter = None;
+        let mut t = lock(&self.table);
+        t.adapter = None;
+        let _idle = self
+            .idle
+            .wait_while(t, |t| t.in_flight > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// A handle is closed for good (`EvtFileClose`, after every call on it ended): as
+    /// [`Driver::cleanup`], again, for what a call still running at cleanup added.
+    pub fn close(&self, handle: HandleId) {
+        self.cleanup(handle);
     }
 }
 

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use prostir_driver_interface::display::{
-    ADD_CURSOR_IN_FRAME, ADD_HDR10, FEATURE_HDR10, MAX_HANDLES, MonitorName,
+    ADD_CURSOR_IN_FRAME, ADD_HDR10, FEATURE_HDR10, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
 };
 
 use super::*;
@@ -138,8 +138,8 @@ fn driver() -> Driver<Fake> {
     let d = Driver::new(Fake::default(), 0);
     *d.idd().console.lock().unwrap() = Some(1);
     d.adapter_started(1);
-    d.version(A, &v1(), Some(ME)).unwrap();
-    d.version(B, &v1(), Some(ME)).unwrap();
+    d.version(A, true, &v1(), Some(ME)).unwrap();
+    d.version(B, true, &v1(), Some(ME)).unwrap();
     d
 }
 
@@ -187,8 +187,8 @@ fn version_fixes_the_handle_once() {
         interface_major: INTERFACE_MAJOR + 1,
         interface_minor: 0,
     };
-    assert_eq!(d.version(A, &v2, Some(ME)), Ok(()));
-    assert_eq!(d.version(A, &v1(), Some(ME)), Ok(()));
+    assert_eq!(d.version(A, true, &v2, Some(ME)), Ok(()));
+    assert_eq!(d.version(A, true, &v1(), Some(ME)), Ok(()));
     assert_eq!(
         d.add(A, Some(&ME), &add(1)),
         Err(Status::InvalidDeviceState)
@@ -198,7 +198,7 @@ fn version_fixes_the_handle_once() {
         interface_major: 0,
         interface_minor: 9,
     };
-    d.version(B, &v0, Some(ME)).unwrap();
+    d.version(B, true, &v0, Some(ME)).unwrap();
     assert_eq!(
         d.add(B, Some(&ME), &add(1)),
         Err(Status::InvalidDeviceState)
@@ -209,30 +209,78 @@ fn version_fixes_the_handle_once() {
         interface_major: INTERFACE_MAJOR,
         interface_minor: INTERFACE_MINOR + 3,
     };
-    d.version(c, &newer, Some(ME)).unwrap();
+    d.version(c, true, &newer, Some(ME)).unwrap();
     assert_eq!(lock(&d.table).handles[&c].minor, INTERFACE_MINOR);
     assert!(d.add(c, Some(&ME), &add(1)).is_ok());
     // The first VERSION's caller stays.
-    d.version(c, &v1(), Some(caller(2, 1))).unwrap();
+    d.version(c, true, &v1(), Some(caller(2, 1))).unwrap();
     assert_eq!(lock(&d.table).handles[&c].caller, Some(ME));
 }
 
 #[test]
 fn at_most_max_handles_get_a_version() {
     let d = Driver::new(Fake::default(), 0);
+    // Eight users with eight handles each.
+    let of = |h: usize| Some(caller(u8::try_from(h / 8).unwrap(), 1));
     for h in 0..MAX_HANDLES as usize {
-        d.version(HandleId(h), &v1(), Some(ME)).unwrap();
+        d.version(HandleId(h), true, &v1(), of(h)).unwrap();
     }
     let extra = HandleId(MAX_HANDLES as usize);
     assert_eq!(
-        d.version(extra, &v1(), Some(ME)),
+        d.version(extra, true, &v1(), Some(caller(99, 1))),
         Err(Status::QuotaExceeded)
     );
     // A handle that has one is answered as before.
-    assert_eq!(d.version(HandleId(0), &v1(), Some(ME)), Ok(()));
+    assert_eq!(d.version(HandleId(0), true, &v1(), of(0)), Ok(()));
     // A closed handle frees its place.
     d.cleanup(HandleId(3));
-    assert_eq!(d.version(extra, &v1(), Some(ME)), Ok(()));
+    assert_eq!(d.version(extra, true, &v1(), Some(caller(99, 1))), Ok(()));
+}
+
+#[test]
+fn one_user_gets_at_most_max_handles_per_user() {
+    let d = Driver::new(Fake::default(), 0);
+    let per_user = MAX_HANDLES_PER_USER as usize;
+    for h in 0..per_user {
+        d.version(HandleId(h), true, &v1(), Some(ME)).unwrap();
+    }
+    assert_eq!(
+        d.version(HandleId(per_user), true, &v1(), Some(ME)),
+        Err(Status::QuotaExceeded)
+    );
+    // Another user still gets one, and so does this user after a close.
+    d.version(HandleId(100), true, &v1(), Some(caller(2, 1)))
+        .unwrap();
+    d.close(HandleId(0));
+    d.version(HandleId(per_user), true, &v1(), Some(ME))
+        .unwrap();
+    // Calls whose caller could not be read share one bucket.
+    for h in 200..200 + per_user {
+        d.version(HandleId(h), true, &v1(), None).unwrap();
+    }
+    assert_eq!(
+        d.version(HandleId(300), true, &v1(), None),
+        Err(Status::QuotaExceeded)
+    );
+}
+
+#[test]
+fn a_handle_opened_for_reading_gets_no_state() {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    for h in 0..(MAX_HANDLES as usize * 2) {
+        assert_eq!(d.version(HandleId(h), false, &v1(), Some(ME)), Ok(()));
+    }
+    assert!(lock(&d.table).handles.is_empty());
+    // Its other calls find no version (Windows refuses them before, by the codes'
+    // access bits).
+    assert_eq!(
+        d.add(HandleId(0), Some(&ME), &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    // A handle opened for writing still gets its place.
+    d.version(HandleId(1000), true, &v1(), Some(ME)).unwrap();
 }
 
 #[test]
@@ -344,7 +392,7 @@ fn hdr10_is_taken_when_offered() {
     let d = Driver::new(Fake::default(), FEATURE_HDR10);
     *d.idd().console.lock().unwrap() = Some(1);
     d.adapter_started(1);
-    d.version(A, &v1(), Some(ME)).unwrap();
+    d.version(A, true, &v1(), Some(ME)).unwrap();
     let hdr = AddRequest {
         flags: ADD_HDR10,
         ..add(1)
@@ -413,7 +461,8 @@ fn the_session_gate() {
     let d = driver();
     let other_handle = HandleId(0xD);
     // Another user's handle, in another session.
-    d.version(other_handle, &v1(), Some(caller(9, 2))).unwrap();
+    d.version(other_handle, true, &v1(), Some(caller(9, 2)))
+        .unwrap();
     assert_eq!(
         d.add(other_handle, Some(&caller(9, 2)), &add(1)),
         Err(Status::AccessDenied)
@@ -430,7 +479,7 @@ fn the_session_gate() {
     assert_eq!(d.add(A, None, &add(1)), Err(Status::AccessDenied));
     // A handle whose caller could not be read.
     let unknown = HandleId(0xE);
-    d.version(unknown, &v1(), None).unwrap();
+    d.version(unknown, true, &v1(), None).unwrap();
     assert_eq!(
         d.add(unknown, Some(&ME), &add(1)),
         Err(Status::AccessDenied)
@@ -651,7 +700,7 @@ fn windows_refusing_leaves_nothing() {
 fn adapter_not_started() {
     let d = Driver::new(Fake::default(), 0);
     *d.idd().console.lock().unwrap() = Some(1);
-    d.version(A, &v1(), Some(ME)).unwrap();
+    d.version(A, true, &v1(), Some(ME)).unwrap();
     assert_eq!(d.add(A, Some(&ME), &add(1)), Err(Status::DeviceNotReady));
     // The render preference waits for the adapter.
     let render = SetRenderAdapterRequest { luid: LUID };
@@ -749,7 +798,7 @@ fn many_handles_at_once() {
             let d = Arc::clone(&d);
             thread::spawn(move || {
                 let h = HandleId(t as usize);
-                d.version(h, &v1(), Some(ME)).unwrap();
+                d.version(h, true, &v1(), Some(ME)).unwrap();
                 for round in 0..200 {
                     let serial = t * 1000 + round;
                     if let Ok(r) = d.add(h, Some(&ME), &add(serial)) {
@@ -832,4 +881,68 @@ fn the_signal_matches_the_edid() {
 fn container_ids_differ_by_serial() {
     assert_ne!(container_id(1), container_id(2));
     assert_eq!(container_id(7).data1, 7);
+}
+
+#[test]
+fn a_version_after_cleanup_is_forgotten_at_close() {
+    let d = driver();
+    // A VERSION that was still running when the handle's cleanup came.
+    for round in 0..(MAX_HANDLES * 2) {
+        d.cleanup(A);
+        d.version(A, true, &v1(), Some(ME)).unwrap();
+        if round == 0 {
+            // Even a monitor made after cleanup goes at close.
+            d.add(A, Some(&ME), &add(1)).unwrap();
+        }
+        d.close(A);
+        assert!(!lock(&d.table).handles.contains_key(&A));
+    }
+    assert_eq!(count(&d), 0);
+    // The slots are free: a new handle gets a version.
+    d.version(HandleId(0xC), true, &v1(), Some(ME)).unwrap();
+}
+
+#[test]
+fn the_adapter_stops_after_the_calls_in_flight() {
+    let d = Arc::new(driver());
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    *d.idd().pause.lock().unwrap() = Some((started_tx, go_rx));
+    let adder = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.add(A, Some(&ME), &add(1)))
+    };
+    started_rx.recv().unwrap();
+    let stopper = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.adapter_stopped())
+    };
+    thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        !stopper.is_finished(),
+        "D0Exit returned while IddCx was called"
+    );
+    go_tx.send(()).unwrap();
+    stopper.join().unwrap();
+    // The monitor was made on the adapter that stopped: nothing to depart.
+    assert_eq!(adder.join().unwrap(), Err(Status::DeviceNotReady));
+    assert!(matches!(calls(&d).as_slice(), [Call::Create { .. }]));
+    // Nothing more reaches Windows until the adapter starts again.
+    assert_eq!(d.add(A, Some(&ME), &add(2)), Err(Status::DeviceNotReady));
+    assert!(calls(&d).is_empty());
+}
+
+#[test]
+fn update_mode_to_the_same_mode_does_nothing() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(&d);
+    let same = UpdateModeRequest {
+        monitor: id,
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(d.update_mode(A, Some(&ME), &same), Ok(()));
+    assert!(calls(&d).is_empty());
 }

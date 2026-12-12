@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use prostir_driver_interface::display::{
     ADD_HDR10, AddReply, AddRequest, INTERFACE_GUID, INTERFACE_MAJOR, INTERFACE_MINOR, IOCTL_ADD,
-    IOCTL_REMOVE, IOCTL_UPDATE_MODE, IOCTL_VERSION, MonitorName, RemoveRequest, UpdateModeRequest,
-    VersionReply, VersionRequest,
+    IOCTL_REMOVE, IOCTL_UPDATE_MODE, IOCTL_VERSION, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
+    RemoveRequest, UpdateModeRequest, VersionReply, VersionRequest,
 };
 use prostir_driver_interface::{Luid, Message, Status};
 
@@ -144,12 +144,16 @@ impl Device {
     }
 
     fn open_path(path: &str) -> Result<Self, String> {
+        Self::open_with(path, GENERIC_READ | GENERIC_WRITE)
+    }
+
+    fn open_with(path: &str, access: u32) -> Result<Self, String> {
         let name = wide(path);
         // SAFETY: a zero-terminated name; no security attributes, no template.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
@@ -758,6 +762,9 @@ fn all() -> Result<(), String> {
     // A process ended without REMOVE.
     kill_test(&mut r)?;
 
+    // Handle slots; `a` is this user's only handle with a version now.
+    handle_slots(&mut r)?;
+
     // The limit: 16 monitors, all handles together.
     let mut more = Vec::new();
     for serial in 9200..9216 {
@@ -814,6 +821,57 @@ fn all() -> Result<(), String> {
 }
 
 /// A child process adds a monitor and is ended without closing its handle.
+/// Handles opened for reading only get no slot; one user gets `MAX_HANDLES_PER_USER`
+/// (INTERFACE.md, section 11). Expects one handle of this user with a version open.
+fn handle_slots(r: &mut Report) -> Result<(), String> {
+    let path = first_path()?;
+    let readers = (0..MAX_HANDLES + 8)
+        .map(|_| Device::open_with(&path, GENERIC_READ))
+        .collect::<Result<Vec<_>, _>>()?;
+    let answered = readers.iter().filter(|d| d.version().is_ok()).count();
+    r.check(
+        "handles opened for reading: VERSION answered, no slot taken",
+        answered == readers.len(),
+        format!("{answered} of {}", readers.len()),
+    );
+    if let Some(reader) = readers.first() {
+        r.refused(
+            "a handle opened for reading: ADD",
+            reader.add(&request(9300, 1280, 720, 60_000, "Prostir r")),
+            Status::AccessDenied,
+        );
+    }
+    let mut writers = Vec::new();
+    let refused = loop {
+        let d = Device::open_path(&path)?;
+        match d.version() {
+            Ok(_) => writers.push(d),
+            Err(e) => break Some(e),
+        }
+        if writers.len() > MAX_HANDLES as usize {
+            break None;
+        }
+    };
+    let want = Status::QuotaExceeded.win32_error();
+    r.check(
+        "one user's handles: the 9th refused",
+        writers.len() + 1 == MAX_HANDLES_PER_USER as usize && refused == Some(want),
+        format!(
+            "{} more besides the first, then {refused:?}, want error {want}",
+            writers.len()
+        ),
+    );
+    writers.pop();
+    let again = Device::open_path(&path)?.version();
+    r.check(
+        "a closed handle frees its slot",
+        again.is_ok(),
+        format!("{again:?}"),
+    );
+    info("handle slots: one user only; another user's handles were not tried");
+    Ok(())
+}
+
 fn kill_test(r: &mut Report) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = Command::new(exe)

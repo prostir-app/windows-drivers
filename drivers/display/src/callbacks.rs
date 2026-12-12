@@ -10,11 +10,12 @@
 
 use prostir_display_core::{HandleId, MAX_MONITORS, Timing};
 use wdk_sys::{
-    NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, WDF_POWER_DEVICE_STATE,
-    WDFDEVICE, WDFFILEOBJECT, call_unsafe_wdf_function_binding,
+    FILE_WRITE_DATA, GENERIC_ALL, GENERIC_WRITE, NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER,
+    STATUS_SUCCESS, WDF_POWER_DEVICE_STATE, WDF_REQUEST_PARAMETERS, WDFDEVICE, WDFFILEOBJECT,
+    WDFREQUEST, call_unsafe_wdf_function_binding,
 };
 
-use crate::device::{self, ADAPTER_CONTEXT, Adapter, monitor_mode, target_mode};
+use crate::device::{self, ADAPTER_CONTEXT, Adapter, FILE_CONTEXT, monitor_mode, target_mode};
 use crate::iddcx::{
     _IDDSTRUCTENUM, IDARG_IN_ADAPTER_INIT, IDARG_IN_ADAPTER_INIT_FINISHED, IDARG_IN_COMMITMODES,
     IDARG_IN_GETDEFAULTDESCRIPTIONMODES, IDARG_IN_PARSEMONITORDESCRIPTION,
@@ -253,4 +254,41 @@ pub(crate) extern "C" fn file_cleanup(file: WDFFILEOBJECT) {
         driver.cleanup(HandleId(file as usize));
     }
     // TODO(#4): cancel its pending `WAIT_EVENT` calls.
+}
+
+/// A handle to the control interface opens. It is marked if it was opened for writing:
+/// only such a handle gets state at `VERSION` (INTERFACE.md, section 11). Windows
+/// itself refuses the other calls on a handle without write access, by the access
+/// bits of their codes.
+pub(crate) extern "C" fn file_create(_device: WDFDEVICE, request: WDFREQUEST, file: WDFFILEOBJECT) {
+    let mut parameters = WDF_REQUEST_PARAMETERS {
+        Size: size_of::<WDF_REQUEST_PARAMETERS>() as u16,
+        ..WDF_REQUEST_PARAMETERS::default()
+    };
+    // SAFETY: a live create request WDF gave the driver, not completed.
+    unsafe {
+        call_unsafe_wdf_function_binding!(WdfRequestGetParameters, request, &mut parameters);
+    };
+    // SAFETY: a create request's parameters are its `Create` member.
+    let security = unsafe { parameters.Parameters.Create.SecurityContext };
+    // SAFETY: WDF's pointer for this request, valid while it is not completed; null
+    // is read as no write access.
+    let access = unsafe { security.as_ref() }.map_or(0, |s| s.DesiredAccess);
+    if access & (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL) != 0 {
+        // SAFETY: the file object is new and nothing else uses its context yet.
+        unsafe { FILE_CONTEXT.set(file.cast(), core::ptr::dangling_mut()) };
+    }
+    // SAFETY: the request is completed once, here.
+    unsafe { call_unsafe_wdf_function_binding!(WdfRequestComplete, request, STATUS_SUCCESS) };
+}
+
+/// A handle to the control interface is closed for good: every call on it has ended.
+/// What a call still running at cleanup added for it goes now.
+pub(crate) extern "C" fn file_close(file: WDFFILEOBJECT) {
+    // SAFETY: WDF passes a live file object of the driver's device.
+    let device = unsafe { call_unsafe_wdf_function_binding!(WdfFileObjectGetDevice, file) };
+    // SAFETY: the file object's device lives at least as long as this callback.
+    if let Some(driver) = unsafe { device::driver(device) } {
+        driver.close(HandleId(file as usize));
+    }
 }
