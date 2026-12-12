@@ -53,6 +53,14 @@ mod doc {
     }
 
     #[repr(C)]
+    pub struct UpdateModeReply {
+        pub size: u32,
+        pub outcome: u32,
+        pub adapter_luid: Luid,
+        pub target_id: u32,
+    }
+
+    #[repr(C)]
     pub struct UpdateModeRequest {
         pub size: u32,
         pub monitor: u32,
@@ -133,6 +141,7 @@ fn every_message_has_the_documented_size() {
     sizes::<AddRequest, doc::AddRequest>(40);
     sizes::<AddReply, doc::AddReply>(20);
     sizes::<UpdateModeRequest, doc::UpdateModeRequest>(20);
+    sizes::<UpdateModeReply, doc::UpdateModeReply>(20);
     sizes::<RemoveRequest, doc::RemoveRequest>(8);
     sizes::<SetRenderAdapterRequest, doc::SetRenderAdapterRequest>(12);
     sizes::<CursorShapeRequest, doc::CursorShapeRequest>(12);
@@ -198,6 +207,15 @@ fn fields_sit_at_the_documented_offsets() {
         (-3i32) as u32
     );
     assert_eq!(le32(&b, offset_of!(doc::AddReply, target_id)), 4);
+
+    let b = encoded(&UpdateModeReply {
+        outcome: UPDATE_MADE_AGAIN,
+        adapter_luid: Luid { low: 5, high: 6 },
+        target_id: 7,
+    });
+    assert_eq!(le32(&b, offset_of!(doc::UpdateModeReply, outcome)), 2);
+    assert_eq!(le32(&b, offset_of!(doc::UpdateModeReply, adapter_luid)), 5);
+    assert_eq!(le32(&b, offset_of!(doc::UpdateModeReply, target_id)), 7);
 
     let b = encoded(&UpdateModeRequest {
         monitor: 1,
@@ -337,8 +355,12 @@ fn constants_match_interface_md() {
         [1, 2, 3, 4, 5]
     );
     assert_eq!((GONE_FAILED, GONE_SESSION), (1, 2));
+    assert_eq!((UPDATE_IN_PLACE, UPDATE_MADE_AGAIN), (1, 2));
     assert_eq!((CURSOR_ALPHA, CURSOR_MASKED_COLOR), (1, 2));
-    assert_eq!((WAIT_EVENT_MAX_PENDING, MAX_HANDLES), (8, 64));
+    assert_eq!(
+        (WAIT_EVENT_MAX_PENDING, MAX_HANDLES, MAX_HANDLES_PER_USER),
+        (8, 64, 8)
+    );
     assert_eq!((MIN_WIDTH, MIN_HEIGHT, MAX_SIDE), (640, 480, 16384));
     assert_eq!((MIN_REFRESH_MHZ, MAX_REFRESH_MHZ), (1000, 500_000));
     assert_eq!(
@@ -383,6 +405,11 @@ fn every_message_survives_the_wire() {
             high: -1,
         },
         target_id: 257,
+    });
+    round_trip(&UpdateModeReply {
+        outcome: UPDATE_IN_PLACE,
+        adapter_luid: Luid { low: 9, high: 0 },
+        target_id: 258,
     });
     round_trip(&UpdateModeRequest {
         monitor: 2,
@@ -486,6 +513,7 @@ fn short_input_is_refused() {
     refused::<AddRequest>();
     refused::<AddReply>();
     refused::<UpdateModeRequest>();
+    refused::<UpdateModeReply>();
     refused::<RemoveRequest>();
     refused::<SetRenderAdapterRequest>();
     refused::<CursorShapeRequest>();
@@ -763,6 +791,7 @@ fn decode_all(bytes: &[u8]) {
     decode_anything::<AddRequest>(bytes);
     decode_anything::<AddReply>(bytes);
     decode_anything::<UpdateModeRequest>(bytes);
+    decode_anything::<UpdateModeReply>(bytes);
     decode_anything::<RemoveRequest>(bytes);
     decode_anything::<SetRenderAdapterRequest>(bytes);
     decode_anything::<CursorShapeRequest>(bytes);

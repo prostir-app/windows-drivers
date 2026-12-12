@@ -36,6 +36,8 @@ pub const INTERFACE_MINOR: u16 = 0;
 pub const WAIT_EVENT_MAX_PENDING: u32 = 8;
 /// Handles with a version, all users together.
 pub const MAX_HANDLES: u32 = 64;
+/// Handles with a version of one user.
+pub const MAX_HANDLES_PER_USER: u32 = 8;
 /// The narrowest monitor, in pixels.
 pub const MIN_WIDTH: u32 = 640;
 /// The lowest monitor, in pixels.
@@ -68,7 +70,8 @@ const fn call(function: u32, access: u32) -> u32 {
 pub const IOCTL_VERSION: u32 = call(0x800, FILE_ANY_ACCESS);
 /// [`AddRequest`]; answers [`AddReply`].
 pub const IOCTL_ADD: u32 = call(0x801, FILE_READ_WRITE_ACCESS);
-/// [`UpdateModeRequest`]; no output. The monitor keeps its id and its place.
+/// [`UpdateModeRequest`]; answers [`UpdateModeReply`]. The monitor keeps its id and
+/// serial, and its place when the reply says [`UPDATE_IN_PLACE`].
 pub const IOCTL_UPDATE_MODE: u32 = call(0x802, FILE_READ_WRITE_ACCESS);
 /// [`RemoveRequest`]; no output.
 pub const IOCTL_REMOVE: u32 = call(0x803, FILE_READ_WRITE_ACCESS);
@@ -355,6 +358,43 @@ impl Message for AddReply {
     fn read_fields(r: &mut Reader<'_>) -> Self {
         Self {
             monitor: r.u32(),
+            adapter_luid: read_luid(r),
+            target_id: r.u32(),
+        }
+    }
+}
+
+/// [`UpdateModeReply::outcome`]: Windows changed the mode in place; the monitor kept its
+/// place and its windows.
+pub const UPDATE_IN_PLACE: u32 = 1;
+/// [`UpdateModeReply::outcome`]: the monitor left Windows and came back with the new mode,
+/// the same id, serial and target; Windows may have moved its windows.
+pub const UPDATE_MADE_AGAIN: u32 = 2;
+
+/// How [`IOCTL_UPDATE_MODE`] changed the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UpdateModeReply {
+    /// [`UPDATE_IN_PLACE`] or [`UPDATE_MADE_AGAIN`].
+    pub outcome: u32,
+    /// As in [`AddReply`]: the display adapter's LUID now.
+    pub adapter_luid: Luid,
+    /// As in [`AddReply`]: the target id now.
+    pub target_id: u32,
+}
+
+impl Message for UpdateModeReply {
+    const MIN_SIZE: usize = 20;
+    const SIZE: usize = 20;
+
+    fn write_fields(&self, w: &mut Writer<'_>) {
+        w.u32(self.outcome);
+        w.bytes(&luid_bytes(self.adapter_luid));
+        w.u32(self.target_id);
+    }
+
+    fn read_fields(r: &mut Reader<'_>) -> Self {
+        Self {
+            outcome: r.u32(),
             adapter_luid: read_luid(r),
             target_id: r.u32(),
         }

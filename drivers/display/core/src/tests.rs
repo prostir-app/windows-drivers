@@ -1,0 +1,1320 @@
+//! The rules behind a fake [`Idd`].
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use prostir_driver_interface::display::{
+    ADD_CURSOR_IN_FRAME, ADD_HDR10, FEATURE_HDR10, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
+};
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Create {
+        adapter: u32,
+        id: u32,
+        serial: u32,
+        connector: u32,
+        mode: Mode,
+    },
+    Depart(u32),
+    Update(u32, Mode),
+    Render(u32, Luid),
+}
+
+/// Windows, faked. The adapter is a number counting its starts; a monitor is
+/// `adapter * 1000 + id`.
+#[derive(Default)]
+struct Fake {
+    calls: Mutex<Vec<Call>>,
+    console: Mutex<Option<u32>>,
+    refuse: Mutex<bool>,
+    /// A mode `create_monitor` refuses.
+    refuse_mode: Mutex<Option<Mode>>,
+    /// Refuses `update_mode`.
+    refuse_update: Mutex<bool>,
+    /// When set, `create_monitor` says it started, then waits to be let go.
+    pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+const LUID: Luid = Luid { low: 0x77, high: 0 };
+
+impl Idd for Fake {
+    type Adapter = u32;
+    type Monitor = u32;
+
+    fn create_monitor(&self, adapter: u32, m: &NewMonitor<'_>) -> Result<Arrival<u32>, Status> {
+        // The EDID holds the mode and the serial.
+        let timing = prostir_display_edid::preferred_timing(m.edid).unwrap();
+        assert_eq!(timing, Timing::for_mode(m.mode).unwrap());
+        assert_eq!(&m.edid[12..16], &m.serial.to_le_bytes());
+        assert_eq!(m.container_id, container_id(m.serial));
+        if let Some((started, go)) = self.pause.lock().unwrap().take() {
+            started.send(()).unwrap();
+            go.recv().unwrap();
+        }
+        self.calls.lock().unwrap().push(Call::Create {
+            adapter,
+            id: m.id,
+            serial: m.serial,
+            connector: m.connector,
+            mode: m.mode,
+        });
+        if *self.refuse.lock().unwrap() || *self.refuse_mode.lock().unwrap() == Some(m.mode) {
+            return Err(Status::Unsuccessful);
+        }
+        Ok(Arrival {
+            monitor: adapter * 1000 + m.id,
+            adapter_luid: LUID,
+            target_id: 0x100 + m.id,
+        })
+    }
+
+    fn depart(&self, monitor: u32) {
+        self.calls.lock().unwrap().push(Call::Depart(monitor));
+    }
+
+    fn update_mode(&self, monitor: u32, mode: Mode) -> Result<(), Status> {
+        self.calls.lock().unwrap().push(Call::Update(monitor, mode));
+        if *self.refuse_update.lock().unwrap() {
+            return Err(Status::Unsuccessful);
+        }
+        Ok(())
+    }
+
+    fn set_render_adapter(&self, adapter: u32, luid: Luid) -> Result<(), Status> {
+        self.calls.lock().unwrap().push(Call::Render(adapter, luid));
+        Ok(())
+    }
+
+    fn console_session(&self) -> Option<u32> {
+        *self.console.lock().unwrap()
+    }
+}
+
+const A: HandleId = HandleId(0xA);
+const B: HandleId = HandleId(0xB);
+
+fn user(n: u8) -> Sid {
+    // S-1-5-21-n
+    Sid::new(&[1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, n, 0, 0, 0]).unwrap()
+}
+
+fn caller(n: u8, session: u32) -> Caller {
+    Caller {
+        user: user(n),
+        session,
+    }
+}
+
+const ME: Caller = Caller {
+    user: Sid {
+        bytes: {
+            let mut b = [0; SID_MAX];
+            let s = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0];
+            let mut i = 0;
+            while i < s.len() {
+                b[i] = s[i];
+                i += 1;
+            }
+            b
+        },
+        len: 16,
+    },
+    session: 1,
+};
+
+fn v1() -> VersionRequest {
+    VersionRequest {
+        interface_major: INTERFACE_MAJOR,
+        interface_minor: INTERFACE_MINOR,
+    }
+}
+
+fn add(serial: u32) -> AddRequest {
+    AddRequest {
+        serial,
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        flags: 0,
+        name: MonitorName::new("Prostir").unwrap(),
+    }
+}
+
+/// A started driver with handle `A` (and `B`) of the console user, session 1.
+fn driver() -> Driver<Fake> {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    d.version(A, true, &v1(), Some(ME)).unwrap();
+    d.version(B, true, &v1(), Some(ME)).unwrap();
+    d
+}
+
+fn calls(d: &Driver<Fake>) -> Vec<Call> {
+    std::mem::take(&mut *d.idd().calls.lock().unwrap())
+}
+
+fn count(d: &Driver<Fake>) -> usize {
+    lock(&d.table).monitors.len()
+}
+
+#[test]
+fn sid_parses_and_refuses() {
+    assert_eq!(ME.user, user(1));
+    assert_eq!(user(1).as_bytes().len(), 16);
+    // Extra bytes after the SID are left out.
+    let mut long = user(2).as_bytes().to_vec();
+    long.extend([9, 9, 9]);
+    assert_eq!(Sid::new(&long), Some(user(2)));
+    assert_eq!(Sid::new(&[]), None);
+    assert_eq!(Sid::new(&[2, 0, 0, 0, 0, 0, 0, 5]), None, "revision 2");
+    assert_eq!(Sid::new(&[1, 16]), None, "16 sub-authorities");
+    assert_eq!(Sid::new(&[1, 1, 0, 0, 0, 0, 0, 5, 1]), None, "cut short");
+    let largest = [[1u8, 15].as_slice(), &[0; 66]].concat();
+    assert_eq!(Sid::new(&largest).unwrap().as_bytes().len(), SID_MAX);
+}
+
+#[test]
+fn version_fixes_the_handle_once() {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    // Before VERSION, every other call is refused.
+    assert_eq!(
+        d.add(A, Some(&ME), &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    assert_eq!(
+        d.remove(A, &RemoveRequest { monitor: 1 }),
+        Err(Status::InvalidDeviceState)
+    );
+    // Another major: answered, but the handle stays unusable, and a later VERSION
+    // changes nothing.
+    let v2 = VersionRequest {
+        interface_major: INTERFACE_MAJOR + 1,
+        interface_minor: 0,
+    };
+    assert_eq!(d.version(A, true, &v2, Some(ME)), Ok(()));
+    assert_eq!(d.version(A, true, &v1(), Some(ME)), Ok(()));
+    assert_eq!(
+        d.add(A, Some(&ME), &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    // An older major too.
+    let v0 = VersionRequest {
+        interface_major: 0,
+        interface_minor: 9,
+    };
+    d.version(B, true, &v0, Some(ME)).unwrap();
+    assert_eq!(
+        d.add(B, Some(&ME), &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    // The same major with a newer minor works, at the driver's minor.
+    let c = HandleId(0xC);
+    let newer = VersionRequest {
+        interface_major: INTERFACE_MAJOR,
+        interface_minor: INTERFACE_MINOR + 3,
+    };
+    d.version(c, true, &newer, Some(ME)).unwrap();
+    assert_eq!(lock(&d.table).handles[&c].minor, INTERFACE_MINOR);
+    assert!(d.add(c, Some(&ME), &add(1)).is_ok());
+    // The first VERSION's caller stays.
+    d.version(c, true, &v1(), Some(caller(2, 1))).unwrap();
+    assert_eq!(lock(&d.table).handles[&c].caller, Some(ME));
+}
+
+#[test]
+fn at_most_max_handles_get_a_version() {
+    let d = Driver::new(Fake::default(), 0);
+    // Eight users with eight handles each.
+    let of = |h: usize| Some(caller(u8::try_from(h / 8).unwrap(), 1));
+    for h in 0..MAX_HANDLES as usize {
+        d.version(HandleId(h), true, &v1(), of(h)).unwrap();
+    }
+    let extra = HandleId(MAX_HANDLES as usize);
+    assert_eq!(
+        d.version(extra, true, &v1(), Some(caller(99, 1))),
+        Err(Status::QuotaExceeded)
+    );
+    // A handle that has one is answered as before.
+    assert_eq!(d.version(HandleId(0), true, &v1(), of(0)), Ok(()));
+    // A closed handle frees its place.
+    d.cleanup(HandleId(3));
+    assert_eq!(d.version(extra, true, &v1(), Some(caller(99, 1))), Ok(()));
+}
+
+#[test]
+fn one_user_gets_at_most_max_handles_per_user() {
+    let d = Driver::new(Fake::default(), 0);
+    let per_user = MAX_HANDLES_PER_USER as usize;
+    for h in 0..per_user {
+        d.version(HandleId(h), true, &v1(), Some(ME)).unwrap();
+    }
+    assert_eq!(
+        d.version(HandleId(per_user), true, &v1(), Some(ME)),
+        Err(Status::QuotaExceeded)
+    );
+    // Another user still gets one, and so does this user after a close.
+    d.version(HandleId(100), true, &v1(), Some(caller(2, 1)))
+        .unwrap();
+    d.close(HandleId(0));
+    d.version(HandleId(per_user), true, &v1(), Some(ME))
+        .unwrap();
+    // A caller that could not be read gets no state, so takes no slot.
+    for h in 200..200 + MAX_HANDLES as usize {
+        assert_eq!(d.version(HandleId(h), true, &v1(), None), Ok(()));
+    }
+    assert_eq!(
+        d.add(HandleId(200), None, &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    assert_eq!(lock(&d.table).handles.len(), per_user + 1);
+}
+
+#[test]
+fn a_handle_opened_for_reading_gets_no_state() {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    for h in 0..(MAX_HANDLES as usize * 2) {
+        assert_eq!(d.version(HandleId(h), false, &v1(), Some(ME)), Ok(()));
+    }
+    assert!(lock(&d.table).handles.is_empty());
+    // Its other calls find no version (Windows refuses them before, by the codes'
+    // access bits).
+    assert_eq!(
+        d.add(HandleId(0), Some(&ME), &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    // A handle opened for writing still gets its place.
+    d.version(HandleId(1000), true, &v1(), Some(ME)).unwrap();
+}
+
+#[test]
+fn add_makes_a_monitor() {
+    let d = driver();
+    let reply = d.add(A, Some(&ME), &add(42)).unwrap();
+    assert_eq!(
+        reply,
+        AddReply {
+            monitor: 1,
+            adapter_luid: LUID,
+            target_id: 0x101,
+        }
+    );
+    assert_eq!(
+        calls(&d),
+        [Call::Create {
+            adapter: 1,
+            id: 1,
+            serial: 42,
+            connector: 42 % 16,
+            mode: Mode {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000
+            },
+        }]
+    );
+    // Ids count up and are never given twice, not even after a removal.
+    d.remove(A, &RemoveRequest { monitor: 1 }).unwrap();
+    assert_eq!(calls(&d), [Call::Depart(1001)]);
+    assert_eq!(d.add(A, Some(&ME), &add(42)).unwrap().monitor, 2);
+    assert_eq!(d.add(B, Some(&ME), &add(43)).unwrap().monitor, 3);
+}
+
+#[test]
+fn bad_adds_are_refused_and_change_nothing() {
+    let d = driver();
+    let cases = [
+        (
+            AddRequest {
+                width: 639,
+                ..add(1)
+            },
+            Status::InvalidParameter,
+        ),
+        (
+            AddRequest {
+                height: 16385,
+                ..add(1)
+            },
+            Status::InvalidParameter,
+        ),
+        (
+            AddRequest {
+                refresh_mhz: 999,
+                ..add(1)
+            },
+            Status::InvalidParameter,
+        ),
+        (
+            AddRequest {
+                flags: 1 << 7,
+                ..add(1)
+            },
+            Status::NotSupported,
+        ),
+        (
+            AddRequest {
+                flags: ADD_HDR10,
+                ..add(1)
+            },
+            Status::NotSupported,
+        ),
+    ];
+    for (request, status) in cases {
+        assert_eq!(d.add(A, Some(&ME), &request), Err(status), "{request:?}");
+    }
+    // A name that is not printable ASCII, as the wire may carry.
+    let mut bytes = add(1).to_bytes();
+    bytes[24] = 0x07;
+    let (bad_name, _) = AddRequest::decode(&bytes).unwrap();
+    assert_eq!(
+        d.add(A, Some(&ME), &bad_name),
+        Err(Status::InvalidParameter)
+    );
+    assert_eq!(count(&d), 0);
+    assert!(calls(&d).is_empty());
+    // The cursor flag is known and taken.
+    let cursor = AddRequest {
+        flags: ADD_CURSOR_IN_FRAME,
+        ..add(1)
+    };
+    assert!(d.add(A, Some(&ME), &cursor).is_ok());
+}
+
+/// Bytes of a request as the program sends them.
+trait ToBytes: Message {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![0; Self::SIZE];
+        self.encode(&mut b).unwrap();
+        b
+    }
+}
+impl ToBytes for AddRequest {}
+
+#[test]
+fn hdr10_is_taken_when_offered() {
+    let d = Driver::new(Fake::default(), FEATURE_HDR10);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    d.version(A, true, &v1(), Some(ME)).unwrap();
+    let hdr = AddRequest {
+        flags: ADD_HDR10,
+        ..add(1)
+    };
+    assert!(d.add(A, Some(&ME), &hdr).is_ok());
+}
+
+#[test]
+fn a_serial_is_one_monitor() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(5)).unwrap();
+    assert_eq!(
+        d.add(B, Some(&ME), &add(5)),
+        Err(Status::ObjectNameCollision)
+    );
+    assert_eq!(
+        d.add(A, Some(&ME), &add(5)),
+        Err(Status::ObjectNameCollision)
+    );
+}
+
+#[test]
+fn at_most_sixteen_monitors() {
+    let d = driver();
+    for serial in 0..MAX_MONITORS {
+        let h = if serial % 2 == 0 { A } else { B };
+        d.add(h, Some(&ME), &add(serial)).unwrap();
+    }
+    assert_eq!(d.add(A, Some(&ME), &add(99)), Err(Status::QuotaExceeded));
+    // Every connector index is taken once.
+    let mut connectors: Vec<_> = lock(&d.table)
+        .monitors
+        .iter()
+        .map(|e| e.connector)
+        .collect();
+    connectors.sort_unstable();
+    assert_eq!(connectors, (0..MAX_MONITORS).collect::<Vec<_>>());
+    // One removed makes room for one.
+    d.remove(A, &RemoveRequest { monitor: 1 }).unwrap();
+    assert!(d.add(A, Some(&ME), &add(99)).is_ok());
+}
+
+#[test]
+fn connector_index_follows_the_serial() {
+    assert_eq!(connector_index(3, |_| false), Some(3));
+    assert_eq!(connector_index(19, |c| c == 3), Some(4));
+    assert_eq!(connector_index(15, |c| c == 15), Some(0));
+    assert_eq!(connector_index(u32::MAX, |_| false), Some(15));
+    assert_eq!(connector_index(0, |_| true), None);
+    // In the driver: two serials with the same remainder.
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    d.add(A, Some(&ME), &add(17)).unwrap();
+    let c: Vec<_> = calls(&d)
+        .into_iter()
+        .map(|c| match c {
+            Call::Create { connector, .. } => connector,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(c, [1, 2]);
+}
+
+#[test]
+fn the_session_gate() {
+    let d = driver();
+    let other_handle = HandleId(0xD);
+    // Another user's handle, in another session.
+    d.version(other_handle, true, &v1(), Some(caller(9, 2)))
+        .unwrap();
+    assert_eq!(
+        d.add(other_handle, Some(&caller(9, 2)), &add(1)),
+        Err(Status::AccessDenied)
+    );
+    // The handle's own caller must call.
+    assert_eq!(
+        d.add(A, Some(&caller(9, 1)), &add(1)),
+        Err(Status::AccessDenied)
+    );
+    assert_eq!(
+        d.add(A, Some(&caller(1, 2)), &add(1)),
+        Err(Status::AccessDenied)
+    );
+    assert_eq!(d.add(A, None, &add(1)), Err(Status::AccessDenied));
+    // A handle whose caller could not be read has no state.
+    let unknown = HandleId(0xE);
+    d.version(unknown, true, &v1(), None).unwrap();
+    assert_eq!(
+        d.add(unknown, Some(&ME), &add(1)),
+        Err(Status::InvalidDeviceState)
+    );
+    // The session left the console.
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    *d.idd().console.lock().unwrap() = Some(2);
+    assert_eq!(d.add(A, Some(&ME), &add(2)), Err(Status::AccessDenied));
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::AccessDenied)
+    );
+    let render = SetRenderAdapterRequest { luid: LUID };
+    assert_eq!(
+        d.set_render_adapter(A, Some(&ME), &render),
+        Err(Status::AccessDenied)
+    );
+    *d.idd().console.lock().unwrap() = None;
+    assert_eq!(d.add(A, Some(&ME), &add(2)), Err(Status::AccessDenied));
+    // REMOVE is not gated.
+    assert_eq!(d.remove(A, &RemoveRequest { monitor: id }), Ok(()));
+}
+
+#[test]
+fn a_handle_sees_only_its_own_monitors() {
+    let d = driver();
+    let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let update = UpdateModeRequest {
+        monitor: a,
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(d.update_mode(B, Some(&ME), &update), Err(Status::NotFound));
+    assert_eq!(
+        d.remove(B, &RemoveRequest { monitor: a }),
+        Err(Status::NotFound)
+    );
+    assert_eq!(
+        d.remove(B, &RemoveRequest { monitor: 99 }),
+        Err(Status::NotFound)
+    );
+    assert_eq!(d.remove(A, &RemoveRequest { monitor: a }), Ok(()));
+    assert_eq!(
+        d.remove(A, &RemoveRequest { monitor: a }),
+        Err(Status::NotFound)
+    );
+    assert_eq!(d.update_mode(A, Some(&ME), &update), Err(Status::NotFound));
+}
+
+#[test]
+fn every_monitor_lists_its_timing_first_and_a_short_list() {
+    let mode = Mode {
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+    };
+    let own = Timing::for_mode(mode).unwrap();
+    let timings = listed_timings(own);
+    assert_eq!(timings[0], own);
+    // `SIZES` without the monitor's own size, and well under the 176 that worked.
+    assert_eq!(timings.len(), SIZES.len());
+    assert!(timings.len() <= 64);
+    let mut sizes = SIZES.to_vec();
+    sizes.sort_unstable();
+    sizes.dedup();
+    assert_eq!(sizes.len(), SIZES.len(), "a size twice");
+    // Each at the same refresh rate, and the same timing a mode of that size gets.
+    for &(width, height) in &SIZES {
+        let other = Mode {
+            width,
+            height,
+            ..mode
+        };
+        assert_eq!(
+            listed_timing(own, width, height),
+            Some(Timing::for_mode(other).unwrap()),
+            "{other:?}"
+        );
+        assert!(is_listed(mode, other));
+    }
+    assert!(!is_listed(
+        mode,
+        Mode {
+            width: 2000,
+            ..mode
+        }
+    ));
+    assert!(!is_listed(
+        mode,
+        Mode {
+            refresh_mhz: 59_000,
+            ..mode
+        }
+    ));
+    assert!(is_listed(mode, mode));
+    // An odd size and refresh rate: the rate read back from the timing is close to the
+    // one asked for, so each size gets its timing at nearly that rate.
+    let mut worst = 0;
+    for (width, height, refresh_mhz) in [
+        (1234, 778, 23_976),
+        (1234, 778, 59_940),
+        (640, 480, 23_976),
+        (800, 600, 30_000),
+        (1234, 778, 90_000),
+        (3840, 2160, 143_856),
+        (1920, 1080, 240_000),
+    ] {
+        let odd = Mode {
+            width,
+            height,
+            refresh_mhz,
+        };
+        let own = Timing::for_mode(odd).unwrap();
+        let own_size_listed = usize::from(SIZES.contains(&(width, height)));
+        assert_eq!(
+            listed_timings(own).len(),
+            SIZES.len() + 1 - own_size_listed,
+            "{odd:?}"
+        );
+        for &(width, height) in SIZES.iter().filter(|&&s| s != (odd.width, odd.height)) {
+            let listed = listed_timing(own, width, height).unwrap();
+            let asked = Timing::for_mode(Mode {
+                width,
+                height,
+                refresh_mhz,
+            })
+            .unwrap();
+            assert_eq!(
+                Timing {
+                    clock_10khz: asked.clock_10khz,
+                    ..listed
+                },
+                asked,
+                "{odd:?}"
+            );
+            let off = refresh_mhz.abs_diff(super::refresh_mhz(&listed).unwrap());
+            worst = worst.max(off * 100_000 / refresh_mhz);
+        }
+    }
+    // In thousandths of a percent (`the_refresh_rate_read_back_is_close` sweeps them).
+    assert!(worst <= 150, "{worst}");
+}
+
+#[test]
+fn a_listed_size_changes_in_place() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(&d);
+    let mode = Mode {
+        width: 2560,
+        height: 1440,
+        refresh_mhz: 60_000,
+    };
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: mode.width,
+        height: mode.height,
+        refresh_mhz: mode.refresh_mhz,
+    };
+    let in_place = UpdateModeReply {
+        outcome: UPDATE_IN_PLACE,
+        adapter_luid: LUID,
+        target_id: 0x100 + id,
+    };
+    assert_eq!(d.update_mode(A, Some(&ME), &update), Ok(in_place));
+    assert_eq!(calls(&d), [Call::Update(1001, mode)]);
+    assert_eq!(lock(&d.table).entry(id).unwrap().mode, mode);
+    // And back: the monitor's own mode is listed too.
+    let back = UpdateModeRequest {
+        width: 1920,
+        height: 1080,
+        ..update
+    };
+    assert_eq!(d.update_mode(A, Some(&ME), &back), Ok(in_place));
+    assert_eq!(
+        calls(&d),
+        [Call::Update(
+            1001,
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000
+            }
+        )]
+    );
+    // Refused: the monitor keeps its mode.
+    *d.idd().refuse_update.lock().unwrap() = true;
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    assert_eq!(lock(&d.table).entry(id).unwrap().mode.width, 1920);
+}
+
+#[test]
+fn another_size_makes_the_monitor_again() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(&d);
+    let mode = Mode {
+        width: 2560,
+        height: 1440,
+        refresh_mhz: 144_000,
+    };
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: mode.width,
+        height: mode.height,
+        refresh_mhz: mode.refresh_mhz,
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Ok(UpdateModeReply {
+            outcome: UPDATE_MADE_AGAIN,
+            adapter_luid: LUID,
+            target_id: 0x100 + id,
+        })
+    );
+    // It leaves and comes back with the new EDID, the same id, serial and connector.
+    assert_eq!(
+        calls(&d),
+        [
+            Call::Depart(1001),
+            Call::Create {
+                adapter: 1,
+                id,
+                serial: 1,
+                connector: 1,
+                mode,
+            }
+        ]
+    );
+    let t = lock(&d.table);
+    let e = t.entry(id).unwrap();
+    assert_eq!((e.mode, e.serial, e.connector), (mode, 1, 1));
+    drop(t);
+    // It now lists the sizes at 144 Hz: one of them changes in place.
+    let listed = UpdateModeRequest {
+        width: 1280,
+        height: 720,
+        ..update
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &listed).map(|r| r.outcome),
+        Ok(UPDATE_IN_PLACE)
+    );
+    assert!(matches!(calls(&d).as_slice(), [Call::Update(1001, _)]));
+    // The same rules as ADD.
+    let bad = UpdateModeRequest {
+        width: 100,
+        ..update
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &bad),
+        Err(Status::InvalidParameter)
+    );
+    assert!(calls(&d).is_empty());
+}
+
+#[test]
+fn a_refused_mode_leaves_the_old_one() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let old = lock(&d.table).entry(id).unwrap().mode;
+    calls(&d);
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 2000,
+        height: 1000,
+        refresh_mhz: 60_000,
+    };
+    *d.idd().refuse_mode.lock().unwrap() = Some(Mode {
+        width: 2000,
+        height: 1000,
+        refresh_mhz: 60_000,
+    });
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    let c = calls(&d);
+    assert_eq!(c.len(), 3, "{c:?}");
+    assert!(
+        matches!(c[2], Call::Create { mode, .. } if mode == old),
+        "{c:?}"
+    );
+    assert_eq!(lock(&d.table).entry(id).unwrap().mode, old);
+    // Still there, and removable.
+    assert_eq!(d.remove(A, &RemoveRequest { monitor: id }), Ok(()));
+    assert_eq!(calls(&d), [Call::Depart(1001)]);
+
+    // Neither mode can be made: the monitor is gone.
+    let id = d.add(A, Some(&ME), &add(2)).unwrap().monitor;
+    calls(&d);
+    *d.idd().refuse.lock().unwrap() = true;
+    let update = UpdateModeRequest {
+        monitor: id,
+        ..update
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    assert_eq!(count(&d), 0);
+    assert_eq!(
+        d.remove(A, &RemoveRequest { monitor: id }),
+        Err(Status::NotFound)
+    );
+}
+
+#[test]
+fn a_closed_handle_takes_only_its_monitors() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    d.add(A, Some(&ME), &add(2)).unwrap();
+    let b = d.add(B, Some(&ME), &add(3)).unwrap().monitor;
+    calls(&d);
+    d.cleanup(A);
+    let mut departed = calls(&d);
+    departed.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(departed, [Call::Depart(1001), Call::Depart(1002)]);
+    assert_eq!(count(&d), 1);
+    // A's state is gone; B keeps its monitor.
+    assert_eq!(
+        d.add(A, Some(&ME), &add(4)),
+        Err(Status::InvalidDeviceState)
+    );
+    assert_eq!(d.remove(B, &RemoveRequest { monitor: b }), Ok(()));
+    // Closing a handle twice, or one never seen, does nothing.
+    d.cleanup(A);
+    d.cleanup(HandleId(0x99));
+    assert_eq!(calls(&d), [Call::Depart(1003)]);
+}
+
+#[test]
+fn a_handle_closed_while_add_runs() {
+    let d = Arc::new(driver());
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    *d.idd().pause.lock().unwrap() = Some((started_tx, go_rx));
+    let adder = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.add(A, Some(&ME), &add(1)))
+    };
+    started_rx.recv().unwrap();
+    // The serial is taken while Windows makes the monitor.
+    assert_eq!(
+        d.add(B, Some(&ME), &add(1)),
+        Err(Status::ObjectNameCollision)
+    );
+    // Cleanup does not wait for ADD.
+    d.cleanup(A);
+    go_tx.send(()).unwrap();
+    assert_eq!(adder.join().unwrap(), Err(Status::Cancelled));
+    let c = calls(&d);
+    assert!(
+        matches!(c.as_slice(), [Call::Create { .. }, Call::Depart(1001)]),
+        "{c:?}"
+    );
+    assert_eq!(count(&d), 0);
+}
+
+#[test]
+fn windows_refusing_leaves_nothing() {
+    let d = driver();
+    *d.idd().refuse.lock().unwrap() = true;
+    assert_eq!(d.add(A, Some(&ME), &add(1)), Err(Status::Unsuccessful));
+    assert_eq!(count(&d), 0);
+    *d.idd().refuse.lock().unwrap() = false;
+    assert!(d.add(A, Some(&ME), &add(1)).is_ok());
+}
+
+#[test]
+fn adapter_not_started() {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.version(A, true, &v1(), Some(ME)).unwrap();
+    assert_eq!(d.add(A, Some(&ME), &add(1)), Err(Status::DeviceNotReady));
+    // The render preference waits for the adapter.
+    let render = SetRenderAdapterRequest { luid: LUID };
+    assert_eq!(d.set_render_adapter(A, Some(&ME), &render), Ok(()));
+    assert!(calls(&d).is_empty());
+    d.adapter_started(1);
+    assert_eq!(calls(&d), [Call::Render(1, LUID)]);
+    assert!(d.add(A, Some(&ME), &add(1)).is_ok());
+}
+
+#[test]
+fn set_render_adapter_with_the_adapter_started() {
+    let d = driver();
+    let render = SetRenderAdapterRequest { luid: LUID };
+    assert_eq!(d.set_render_adapter(A, Some(&ME), &render), Ok(()));
+    assert_eq!(calls(&d), [Call::Render(1, LUID)]);
+    // Zero removes the preference: passed on, and not applied at a restart.
+    let none = SetRenderAdapterRequest {
+        luid: Luid::default(),
+    };
+    d.set_render_adapter(A, Some(&ME), &none).unwrap();
+    assert!(d.adapter_stopped());
+    d.adapter_started(2);
+    assert_eq!(calls(&d), [Call::Render(1, Luid::default())]);
+}
+
+#[test]
+fn an_adapter_restart_makes_the_monitors_again() {
+    let d = driver();
+    let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let b = d.add(B, Some(&ME), &add(17)).unwrap().monitor;
+    calls(&d);
+    assert!(d.adapter_stopped());
+    assert_eq!(d.add(A, Some(&ME), &add(2)), Err(Status::DeviceNotReady));
+    let update = UpdateModeRequest {
+        monitor: a,
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::DeviceNotReady)
+    );
+    d.adapter_started(2);
+    // Same ids, serials and connector indexes, on the new adapter.
+    let c = calls(&d);
+    assert_eq!(c.len(), 2);
+    for (call, (id, serial, connector)) in c.iter().zip([(a, 1, 1), (b, 17, 2)]) {
+        assert!(
+            matches!(call, Call::Create { adapter: 2, id: i, serial: s, connector: k, .. }
+                if *i == id && *s == serial && *k == connector),
+            "{call:?}"
+        );
+    }
+    d.update_mode(A, Some(&ME), &update).unwrap();
+    assert!(matches!(calls(&d).as_slice(), [Call::Update(2001, _)]));
+    let other = UpdateModeRequest {
+        width: 2000,
+        height: 1000,
+        ..update
+    };
+    d.update_mode(A, Some(&ME), &other).unwrap();
+    assert!(matches!(
+        calls(&d).as_slice(),
+        [Call::Depart(2001), Call::Create { adapter: 2, .. }]
+    ));
+    d.cleanup(B);
+    assert_eq!(calls(&d), [Call::Depart(2002)]);
+}
+
+#[test]
+fn a_monitor_removed_while_the_adapter_is_stopped() {
+    let d = driver();
+    let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(&d);
+    assert!(d.adapter_stopped());
+    // Its IddCx object went with the adapter: nothing to depart.
+    assert_eq!(d.remove(A, &RemoveRequest { monitor: a }), Ok(()));
+    d.adapter_started(2);
+    assert!(calls(&d).is_empty());
+    assert_eq!(count(&d), 0);
+}
+
+#[test]
+fn a_monitor_that_cannot_be_made_again_is_dropped() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    assert!(d.adapter_stopped());
+    *d.idd().refuse.lock().unwrap() = true;
+    d.adapter_started(2);
+    assert_eq!(count(&d), 0);
+}
+
+#[test]
+fn many_handles_at_once() {
+    let d = Arc::new(Driver::new(Fake::default(), 0));
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    let threads: Vec<_> = (0..8u32)
+        .map(|t| {
+            let d = Arc::clone(&d);
+            thread::spawn(move || {
+                let h = HandleId(t as usize);
+                d.version(h, true, &v1(), Some(ME)).unwrap();
+                for round in 0..200 {
+                    let serial = t * 1000 + round;
+                    if let Ok(r) = d.add(h, Some(&ME), &add(serial)) {
+                        let other = HandleId(((t + 1) % 8) as usize);
+                        let req = RemoveRequest { monitor: r.monitor };
+                        // The other handle may not have its version yet, or be closed.
+                        let theirs = d.remove(other, &req);
+                        assert!(
+                            matches!(theirs, Err(Status::NotFound | Status::InvalidDeviceState)),
+                            "{theirs:?}"
+                        );
+                        if round % 3 == 0 {
+                            d.remove(h, &req).unwrap();
+                        }
+                    }
+                }
+                d.cleanup(h);
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(count(&d), 0);
+    // Every monitor made was departed exactly once.
+    let c = calls(&d);
+    let made = c
+        .iter()
+        .filter(|c| matches!(c, Call::Create { .. }))
+        .count();
+    let departed = c.iter().filter(|c| matches!(c, Call::Depart(_))).count();
+    assert_eq!(made, departed);
+}
+
+#[test]
+fn the_signal_matches_the_edid() {
+    let t = Timing::for_mode(Mode {
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+    })
+    .unwrap();
+    let s = Signal::new(&t);
+    assert_eq!(s.active, (1920, 1080));
+    assert_eq!(s.total, (2000, 1111));
+    assert_eq!(s.pixel_rate, u64::from(t.clock_10khz) * 10_000);
+    let hz = f64::from(s.v_sync.numerator) / f64::from(s.v_sync.denominator);
+    assert!((hz - 60.0).abs() < 0.01, "{hz}");
+    // In lowest terms: pixel rate / (2000 * 1111).
+    let total = 2000 * 1111;
+    let g = gcd(s.pixel_rate, total);
+    assert_eq!(
+        (
+            u64::from(s.v_sync.numerator),
+            u64::from(s.v_sync.denominator)
+        ),
+        (s.pixel_rate / g, total / g)
+    );
+    // The largest mode fits 32 bits, close to its rate.
+    let big = Timing::for_mode(Mode {
+        width: 16384,
+        height: 16384,
+        refresh_mhz: 500_000,
+    });
+    if let Ok(big) = big {
+        let s = Signal::new(&big);
+        assert!(s.v_sync.denominator > 0 && s.h_sync.denominator > 0);
+    }
+    assert_eq!(
+        Rational::new(0, 0),
+        Rational {
+            numerator: 0,
+            denominator: 1
+        }
+    );
+    assert_eq!(Rational::new(u64::MAX, 3), Rational::new(u64::MAX / 3, 1));
+}
+
+#[test]
+fn container_ids_differ_by_serial() {
+    assert_ne!(container_id(1), container_id(2));
+    assert_eq!(container_id(7).data1, 7);
+}
+
+#[test]
+fn a_version_after_cleanup_is_forgotten_at_close() {
+    let d = driver();
+    // A VERSION that was still running when the handle's cleanup came.
+    for round in 0..(MAX_HANDLES * 2) {
+        d.cleanup(A);
+        d.version(A, true, &v1(), Some(ME)).unwrap();
+        if round == 0 {
+            // Even a monitor made after cleanup goes at close.
+            d.add(A, Some(&ME), &add(1)).unwrap();
+        }
+        d.close(A);
+        assert!(!lock(&d.table).handles.contains_key(&A));
+    }
+    assert_eq!(count(&d), 0);
+    // The slots are free: a new handle gets a version.
+    d.version(HandleId(0xC), true, &v1(), Some(ME)).unwrap();
+}
+
+#[test]
+fn the_adapter_stops_after_the_calls_in_flight() {
+    let d = Arc::new(driver());
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    *d.idd().pause.lock().unwrap() = Some((started_tx, go_rx));
+    let adder = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.add(A, Some(&ME), &add(1)))
+    };
+    started_rx.recv().unwrap();
+    let stopper = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.adapter_stopped())
+    };
+    thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        !stopper.is_finished(),
+        "D0Exit returned while IddCx was called"
+    );
+    go_tx.send(()).unwrap();
+    assert!(stopper.join().unwrap(), "D0Exit waited for the call");
+    // The monitor was made on the adapter that stopped: nothing to depart.
+    assert_eq!(adder.join().unwrap(), Err(Status::DeviceNotReady));
+    assert!(matches!(calls(&d).as_slice(), [Call::Create { .. }]));
+    // Nothing more reaches Windows until the adapter starts again.
+    assert_eq!(d.add(A, Some(&ME), &add(2)), Err(Status::DeviceNotReady));
+    assert!(calls(&d).is_empty());
+}
+
+#[test]
+fn update_mode_to_the_same_mode_does_nothing() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(&d);
+    let same = UpdateModeRequest {
+        monitor: id,
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &same)
+            .map(|r| (r.outcome, r.target_id)),
+        Ok((UPDATE_IN_PLACE, 0x100 + id))
+    );
+    assert!(calls(&d).is_empty());
+}
+
+/// Runs `f` on another thread and waits up to 5 s for it: a hang fails the test
+/// instead of stopping it.
+fn within_5_s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = channel();
+    thread::spawn(move || tx.send(f()).unwrap());
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("hung: a lock was taken twice")
+}
+
+fn in_flight(d: &Driver<Fake>) -> usize {
+    lock(&d.table).in_flight
+}
+
+#[test]
+fn a_handle_closed_between_the_two_table_locks_of_add() {
+    let d = Arc::new(driver());
+    // The handle's cleanup marks the monitor orphan after the first lock and before
+    // the second.
+    *lock(&d.between_add) = Some(|d, _| d.cleanup(A));
+    let added = {
+        let d = Arc::clone(&d);
+        within_5_s(move || d.add(A, Some(&ME), &add(1)))
+    };
+    assert_eq!(added, Err(Status::Cancelled));
+    *lock(&d.between_add) = None;
+    // The table is free, nothing is in flight, and nothing reached Windows.
+    assert_eq!(count(&d), 0);
+    assert_eq!(in_flight(&d), 0);
+    assert!(calls(&d).is_empty());
+    // The adapter stopping between them is refused the same way.
+    *lock(&d.between_add) = Some(|d, _| assert!(d.adapter_stopped()));
+    let d2 = Arc::clone(&d);
+    assert_eq!(
+        within_5_s(move || d2.add(B, Some(&ME), &add(2))),
+        Err(Status::DeviceNotReady)
+    );
+    assert_eq!((count(&d), in_flight(&d)), (0, 0));
+}
+
+/// A monitor of `A` whose made-again `UPDATE_MODE` (to 2000x1000, not listed) is
+/// paused inside `create_monitor`; returns the update's thread and its go signal.
+fn paused_update(
+    d: &Arc<Driver<Fake>>,
+) -> (
+    u32,
+    thread::JoinHandle<Result<UpdateModeReply, Status>>,
+    Sender<()>,
+) {
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(d);
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    *d.idd().pause.lock().unwrap() = Some((started_tx, go_rx));
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 2000,
+        height: 1000,
+        refresh_mhz: 60_000,
+    };
+    let updater = {
+        let d = Arc::clone(d);
+        thread::spawn(move || d.update_mode(A, Some(&ME), &update))
+    };
+    started_rx.recv().unwrap();
+    // Made again: departed, the new one being made, one call in flight.
+    assert_eq!(in_flight(d), 1);
+    (id, updater, go_tx)
+}
+
+#[test]
+fn remove_during_a_made_again_update_mode() {
+    let d = Arc::new(driver());
+    let (id, updater, go) = paused_update(&d);
+    let remover = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.remove(A, &RemoveRequest { monitor: id }))
+    };
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !remover.is_finished(),
+        "REMOVE waits for the monitor's lock"
+    );
+    go.send(()).unwrap();
+    assert_eq!(
+        updater.join().unwrap().map(|r| r.outcome),
+        Ok(UPDATE_MADE_AGAIN)
+    );
+    assert_eq!(remover.join().unwrap(), Ok(()));
+    // The new monitor departs; nothing is left, nothing in flight.
+    let c = calls(&d);
+    assert!(
+        matches!(
+            c.as_slice(),
+            [Call::Depart(1001), Call::Create { .. }, Call::Depart(1001)]
+        ),
+        "{c:?}"
+    );
+    assert_eq!((count(&d), in_flight(&d)), (0, 0));
+}
+
+#[test]
+fn cleanup_during_a_made_again_update_mode() {
+    let d = Arc::new(driver());
+    let (_, updater, go) = paused_update(&d);
+    let cleaner = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.cleanup(A))
+    };
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !cleaner.is_finished(),
+        "cleanup waits for the monitor's lock"
+    );
+    go.send(()).unwrap();
+    assert!(updater.join().unwrap().is_ok());
+    cleaner.join().unwrap();
+    let c = calls(&d);
+    assert!(
+        matches!(
+            c.as_slice(),
+            [Call::Depart(1001), Call::Create { .. }, Call::Depart(1001)]
+        ),
+        "{c:?}"
+    );
+    assert_eq!((count(&d), in_flight(&d)), (0, 0));
+}
+
+#[test]
+fn the_adapter_stops_during_a_made_again_update_mode() {
+    let d = Arc::new(driver());
+    let (_, updater, go) = paused_update(&d);
+    let stopper = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.adapter_stopped())
+    };
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !stopper.is_finished(),
+        "D0Exit waits for the call in flight"
+    );
+    go.send(()).unwrap();
+    assert!(stopper.join().unwrap());
+    let _ = updater.join().unwrap();
+    assert_eq!(in_flight(&d), 0);
+}
+
+#[test]
+fn the_refresh_rate_read_back_is_close() {
+    // Every size, at refresh rates over the whole allowed range: how far each listed
+    // timing's rate is from the one asked for, in thousandths of a percent. The fewer
+    // steps the monitor's own pixel clock has (small and slow modes), the further.
+    let mut sizes = SIZES.to_vec();
+    sizes.push((1234, 778));
+    // (from this rate, at most this far): INTERFACE.md, section 5, "UPDATE_MODE".
+    let bounds = [(1_000, 3_000), (10_000, 400), (30_000, 150), (50_000, 100)];
+    let mut worst = [0; 4];
+    for refresh_mhz in (1_000..=500_000)
+        .step_by(997)
+        .chain([1_000, 10_000, 30_000])
+    {
+        for &(width, height) in &sizes {
+            let mode = Mode {
+                width,
+                height,
+                refresh_mhz,
+            };
+            let Ok(own) = Timing::for_mode(mode) else {
+                continue;
+            };
+            for t in listed_timings(own) {
+                let off = u64::from(refresh_mhz.abs_diff(super::refresh_mhz(&t).unwrap()))
+                    * 100_000
+                    / u64::from(refresh_mhz);
+                for (k, &(from, _)) in bounds.iter().enumerate() {
+                    if refresh_mhz >= from {
+                        worst[k] = worst[k].max(off);
+                    }
+                }
+            }
+        }
+    }
+    for (&(from, bound), worst) in bounds.iter().zip(worst) {
+        assert!(worst <= bound, "from {from} mHz: {worst} over {bound}");
+    }
+}

@@ -85,7 +85,7 @@ Windows' `CTL_CODE` builds them. The codes are those of `display::IOCTL_*`.
 |---|---|---|---|---|---|---|
 | `VERSION` | `0x800` | `0x00222000` | buffered | any | `VersionRequest` | `VersionReply` |
 | `ADD` | `0x801` | `0x0022E004` | buffered | read and write | `AddRequest` | `AddReply` |
-| `UPDATE_MODE` | `0x802` | `0x0022E008` | buffered | read and write | `UpdateModeRequest` | none |
+| `UPDATE_MODE` | `0x802` | `0x0022E008` | buffered | read and write | `UpdateModeRequest` | `UpdateModeReply` |
 | `REMOVE` | `0x803` | `0x0022E00C` | buffered | read and write | `RemoveRequest` | none |
 | `SET_RENDER_ADAPTER` | `0x804` | `0x0022E010` | buffered | read and write | `SetRenderAdapterRequest` | none |
 | `WAIT_EVENT` | `0x805` | `0x0022E014` | buffered | read and write | none | `Event` |
@@ -135,7 +135,8 @@ A reader of a structure:
 - MUST read the fields it knows that `size` covers, MUST treat known fields past `size`
   as zero, and MUST ignore bytes past the fields it knows.
 
-A writer of an answer (`VersionReply`, `AddReply`, `Event`, `CursorShapeReply`):
+A writer of an answer (`VersionReply`, `AddReply`, `UpdateModeReply`, `Event`,
+`CursorShapeReply`):
 
 - MUST accept any output buffer at least as long as the answer's 1.0 size, and MUST
   refuse a shorter one with `STATUS_BUFFER_TOO_SMALL`.
@@ -196,6 +197,13 @@ of the interface crate MUST check this over arbitrary bytes.
     pub width: u32,             //  8
     pub height: u32,            // 12
     pub refresh_mhz: u32,       // 16
+}
+
+#[repr(C)] pub struct UpdateModeReply {                                  // 1.0 size 20
+    pub size: u32,              //  0
+    pub outcome: u32,           //  4  UPDATE_IN_PLACE or UPDATE_MADE_AGAIN
+    pub adapter_luid: Luid,     //  8  as in AddReply, now
+    pub target_id: u32,         // 16  as in AddReply, now
 }
 
 #[repr(C)] pub struct RemoveRequest {                                    // 1.0 size 8
@@ -264,6 +272,8 @@ Constants of 1.0:
 | `FEATURE_HDR10` | `1 << 2` | `ADD_HDR10` works (IddCx 1.10 and later). |
 | `ADD_HDR10` | `1 << 0` | An HDR10 monitor. |
 | `ADD_CURSOR_IN_FRAME` | `1 << 1` | No hardware cursor: Windows draws the cursor into the frames. |
+| `UPDATE_IN_PLACE` | 1 | `UPDATE_MODE` changed the mode in place. |
+| `UPDATE_MADE_AGAIN` | 2 | `UPDATE_MODE` made the monitor again with the new mode. |
 | `EVENT_FRAME` | 1 | A new frame. |
 | `EVENT_CURSOR` | 2 | The cursor moved or changed. |
 | `EVENT_TEXTURES` | 3 | A new set of textures. |
@@ -287,7 +297,7 @@ major version: the interface GUID, the code of `VERSION`, the first 8 bytes of
 - The interface has a major and a minor version (`display::INTERFACE_MAJOR`,
   `display::INTERFACE_MINOR`). This document is 1.0.
 - Every addition raises the minor: a field, a call, a flag, a feature bit, an event kind,
-  a reason or an error a call may give.
+  a reason, an outcome or an error a call may give.
 - A change that the append rule cannot carry raises the major and sets the minor to 0:
   removing, moving or changing the meaning of a field, a code or a value, a new meaning
   for zero, or a new requirement on an old call.
@@ -310,13 +320,14 @@ that only wants the driver's version (the repair check) MAY use it.
 | Case | Driver | Program |
 |---|---|---|
 | Same major, same minor | Full behaviour. | Full behaviour. |
-| Same major, driver's minor newer | Behaves as the handle's minor: it MUST NOT send an event kind, a reason, a field or a feature bit newer than the handle's minor. New behaviour is opt-in per handle. | Works as usual. |
+| Same major, driver's minor newer | Behaves as the handle's minor: it MUST NOT send an event kind, a reason, an outcome, a field or a feature bit newer than the handle's minor. New behaviour is opt-in per handle. | Works as usual. |
 | Same major, program's minor newer | Reads the program's longer structures by the append rule. | MUST NOT use a call or flag newer than the driver's minor, and MUST work with what the driver offers (`features`, `minor`). Fields the driver does not send read as zero. |
 | Driver's major older | Answers `VERSION` only. | Shows no virtual monitors, says "update the driver" and offers the update (physical screens keep working). |
 | Driver's major newer | Answers `VERSION` only. | Shows no virtual monitors and says "update Prostir". |
 
 Even within its minor, the program MUST skip an event kind it does not know (it reads
-`size` and `kind` and goes on) and MUST ignore feature bits it does not know.
+`size` and `kind` and goes on), MUST ignore feature bits it does not know, and MUST treat
+an `UpdateModeReply::outcome` it does not know as `UPDATE_MADE_AGAIN`.
 
 ### Releases
 
@@ -344,8 +355,11 @@ Input: `VersionRequest`, or none. Output: `VersionReply`, at least 32 bytes.
   missing because Windows' IddCx is too old (`FEATURE_HDR10` needs 1.10).
 - `iddcx_version` is informational: the program uses `features`, not this number, to
   decide what to do.
-- A handle's state is made at its first successful `VersionRequest`. When 64 handles
-  (`MAX_HANDLES`) already have one, that `VERSION` gets `STATUS_QUOTA_EXCEEDED`.
+- A handle opened for writing gets its state at its first successful
+  `VersionRequest`. When 64 handles (`MAX_HANDLES`) already have one, or 8
+  (`MAX_HANDLES_PER_USER`) of the caller's user, that `VERSION` gets
+  `STATUS_QUOTA_EXCEEDED`. A handle opened for reading only, or whose caller the driver
+  cannot read (section 11), gets the reply and no state.
 
 ### ADD
 
@@ -381,13 +395,40 @@ Monitor ids are never 0 and are not used again while the driver host runs.
 
 ### UPDATE_MODE
 
-Input: `UpdateModeRequest`. Output: none.
+Input: `UpdateModeRequest`. Output: `UpdateModeReply`, at least 20 bytes.
 
-The monitor keeps its id, serial and place; only its one mode changes. The same mode
-rules as `ADD` apply. A monitor the handle does not own gets `STATUS_NOT_FOUND`. The
-call returns when the driver has told Windows of the new mode; new textures follow as a
-`Textures` event once Windows uses it. Whether Windows takes the new mode without the
-program setting it through CCD is To check on a real PC.
+The same mode rules as `ADD` apply, with the same statuses, and a call refused for them
+changes nothing. A monitor the handle does not own gets `STATUS_NOT_FOUND`; a call while
+the adapter is not started gets `STATUS_DEVICE_NOT_READY`; the session gate (section 11)
+applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_PLACE`.
+
+A monitor lists to Windows, when it is made, its own mode and a fixed set of other sizes
+at the same refresh rate (ARCHITECTURE.md, section 4, has the list). Windows takes that
+list only then. So the change is one of two, and the reply's `outcome` says which:
+
+- `UPDATE_IN_PLACE`: the new mode has a listed size and the same refresh rate. Windows
+  changed the mode in place: the monitor keeps its target, its place on the desktop and
+  its windows. Windows may keep the desktop's old size, scaled to the new mode, until
+  the program sets the size through CCD (seen for a larger size on a real PC, and for
+  a smaller one too on the CI runner). The refresh rate is the monitor's, read back
+  from its EDID timing: it may differ from the one asked for by up to 0.1 % from 50 Hz,
+  0.15 % from 30 Hz, 0.4 % from 10 Hz, and 3 % below 10 Hz (the slower and smaller the
+  monitor's own mode, the further).
+- `UPDATE_MADE_AGAIN`: any other mode. The monitor left Windows and came back with the
+  new mode and the same id, serial and connector index, so Windows may have moved its
+  windows, and it may come back off the desktop. Windows gave it the same target on a
+  real PC and on the CI runner; that is Windows' choice, not a promise: the program places it
+  again through CCD with the reply's `adapter_luid` and `target_id`. Its listed sizes are now at the new refresh
+  rate.
+
+The id and serial always stay; the place and the windows stay only when the reply says
+`UPDATE_IN_PLACE`. The call returns when Windows has the new mode; new textures follow
+as a `Textures` event once Windows uses it.
+
+When the change fails, the call fails and the driver keeps the old mode: in place, it
+was never changed; made again, the driver makes the monitor again with its old mode.
+If that fails too, the monitor is gone: the call fails, the id is dead, and a `Gone`
+event with `GONE_FAILED` says so (once events come, #4).
 
 ### REMOVE
 
@@ -537,6 +578,7 @@ The program draws it from `Cursor` events and shapes.
 | Monitors, all handles together | 16 | `MAX_MONITORS` (driver), `max_monitors` |
 | Pending `WAIT_EVENT` per handle | 8 | `WAIT_EVENT_MAX_PENDING` |
 | Handles with a version, all users together | 64 | `MAX_HANDLES` |
+| Handles with a version, one user | 8 | `MAX_HANDLES_PER_USER` |
 | Width | 640 to 16384 px | `MIN_WIDTH`, `MAX_SIDE` |
 | Height | 480 to 16384 px | `MIN_HEIGHT`, `MAX_SIDE` |
 | Refresh rate | 1000 to 500000 mHz | `MIN_REFRESH_MHZ`, `MAX_REFRESH_MHZ` |
@@ -587,7 +629,7 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   | Caller | Outcome |
   |---|---|
   | A process of the console user, medium integrity or higher | Opens for reading and writing; every call. |
-  | A low integrity process | The device's default integrity label refuses writing up, so it opens for reading only and can call `VERSION` alone. |
+  | A low integrity process | The device's default integrity label refuses writing up, so it opens for reading only and can call `VERSION` alone; it gets no state. |
   | An AppContainer or a restricted token | The SDDL grants no AppContainer SID or restricting SID: the open is refused. |
   | A user of another session (Remote Desktop, a user switched away) | Opens, but the session gate leaves `VERSION` and `WAIT_EVENT`, which brings nothing without monitors. |
   | A service other than SYSTEM, a network logon | The open is refused. |
@@ -624,8 +666,14 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
 - **Input.** Every length is checked against the buffer before a byte is read, every
   field against its range, and the name byte by byte. Nothing is allocated from a size
   the program sent.
-- **Denial of service.** At most 64 handles get state, made at their first
-  `VersionRequest`; a handle's event space, of fixed size, is made only at its first
+- **Denial of service.** Only a handle opened for writing, whose caller the driver can
+  read, gets state, made at its first `VersionRequest`: at most 64 such handles in all,
+  and 8 of one user (the user read from the token, as above). Windows itself refuses
+  every call but `VERSION` on a handle without write access, by the access bits of the
+  codes. So a low integrity process
+  cannot use up the places, and one user cannot take them all from another. Eight
+  leaves Prostir room for a restart that overlaps the old process, and for a test tool
+  beside it. A handle's event space, of fixed size, is made only at its first
   `ADD`, which only the console session can do. One console user can make up to 16
   monitors and keep up to 8 calls pending per handle. A user who fills the 16 monitors
   keeps other handles of the same session from adding more; other sessions cannot add
@@ -639,4 +687,13 @@ which it could already capture. An administrator can do anything on the PC.
 
 ## 12. Versions of this document
 
-- 1.0 (not released yet): the first version.
+- 1.0 (not released yet): the first version. Amended before release: only a handle
+  opened for writing, whose caller the driver can read, gets state, and one user gets at
+  most 8 (`MAX_HANDLES_PER_USER`); an unknown `UpdateModeReply::outcome` reads as
+  `UPDATE_MADE_AGAIN`;
+  `UPDATE_MODE` answers `UpdateModeReply`, which says whether the mode changed in place
+  or the monitor was made again, and the monitor keeps its place only in place.
+
+This build of the driver (#3) answers `WAIT_EVENT` and `CURSOR_SHAPE` with
+`STATUS_NOT_IMPLEMENTED` until #4 adds them. That is a fact of this build, not part of
+1.0, and no driver ships to people before #4.
