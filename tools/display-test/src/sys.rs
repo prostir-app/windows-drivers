@@ -244,6 +244,8 @@ unsafe extern "system" {
 
 pub const WAIT_TIMEOUT: u32 = 258;
 pub const ERROR_OPERATION_ABORTED: u32 = 995;
+/// `STATUS_OBJECT_NAME_NOT_FOUND` as a Win32 error.
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 // A child process at Low integrity.
 
@@ -338,6 +340,8 @@ pub const TOKEN_PRIMARY: i32 = 1;
 pub const TOKEN_INTEGRITY_LEVEL: i32 = 25;
 pub const SE_GROUP_INTEGRITY: u32 = 0x20;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The Medium mandatory label, `S-1-16-8192`.
+pub const MEDIUM_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
 /// The Low mandatory label, `S-1-16-4096`.
 pub const LOW_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
 

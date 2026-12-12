@@ -127,9 +127,9 @@ never panics (section 9).
    mode and the other sizes (Listed modes, below), `QueryTargetModes` the current one.
    The table now holds the monitor and the call answers `AddReply`. Windows may assign a
    swap chain already during the arrival (a place it remembered for the serial); the
-   monitor's events are then held until the `ADD` is about to answer. The reply may
-   still reach the program after them, so the program holds events of an id it does
-   not know yet (the owner's decision on #10).
+   monitor's events are then held until the `ADD` is about to answer, and released just
+   before the reply completes, so they normally reach the program first; the program
+   holds events of an id it does not know yet (the owner's decision on #10).
 4. **Placed.** The program adds the monitor to the desktop through CCD. Windows commits
    the mode (`CommitModes`) and assigns a swap chain.
 5. **Active.** `AssignSwapChain` starts the frame thread, which makes the textures and
@@ -218,15 +218,16 @@ The frame thread of a monitor:
    not copy into it (not `B8G8R8A8`) is drained and not copied.
 3. Waits for a new surface (`IddCxSwapChainReleaseAndAcquireBuffer`; on `E_PENDING` it
    waits on the next-surface event, the cursor event and its stop event).
-4. Checks the session gate (`core`'s `may_copy`): when it is closed, it closes the
-   textures, copies nothing (a process of the session that left may still have them
-   open) and queues the session work item; if the gate opens again, the next frame
-   makes a new set. Then it takes a texture by the key rules of INTERFACE.md, section 7
-   (a free one, or the oldest
-   unread one; none means the frame is dropped), checking `AcquireSync`'s code against
-   `S_OK` itself, since `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes; copies the
-   surface into it on the GPU,
-   releases it with the frame's number as the key, and calls
+4. Writes the frame through `core`'s `write_frame`: it checks the session gate, takes a
+   texture by the key rules of INTERFACE.md, section 7 (a free one, or the oldest unread
+   one; none means the frame is dropped), checking `AcquireSync`'s code against `S_OK`
+   itself, since `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes, and copies the
+   surface into it on the GPU. It checks the gate again before it releases the texture
+   with the frame's number as the key. When the gate is closed at either check, the
+   thread closes the textures, a copied texture still acquired, so a process of the
+   session that left sees it abandoned and never gets that frame; the session work item
+   is queued, and if the gate opens again the next frame makes a new set. A closed gate
+   when a set is to be made is not a failure: the swap chain goes on. Then it calls
    `IddCxSwapChainFinishedProcessingFrame` without waiting for the GPU.
 5. Checks the session gate and posts a `Frame` event.
 
@@ -318,13 +319,12 @@ major; add, update, remove; another handle's monitor; bad input; closing a handl
 ending its process, with CCD checked; `WAIT_EVENT` (its limit, calls sent from a thread
 that then ends, cancellation when the handle closes); a frame drawn on a monitor and
 read from the shared textures by name, and a held texture that gets no frame (seen on
-`windows-latest`, #4); a texture opened by name from another process of the user, and
-refused to one at Low integrity; output buffers over the limits of `WAIT_EVENT` and
-`CURSOR_SHAPE`; a cursor move that arrives with its shape and brings no frame,
+`windows-latest`, #4); a texture opened by name from a Medium integrity process of the
+user, and refused to one at Low integrity; output buffers over the limits of `WAIT_EVENT` and
+`CURSOR_SHAPE`; an open with a name after the interface's path, refused (#9); a cursor move that arrives with its shape and brings no frame,
 only where Windows shows a cursor: on the runner it shows none. Still to add: end the driver host
 and check that the interface returns; open from a low integrity process, an
-AppContainer, a restricted token and with a name after the interface's path
-(INTERFACE.md, section 11); ARM64.
+AppContainer and a restricted token (INTERFACE.md, section 11); ARM64.
 
 **Only a real PC:** frames and the cursor on a real GPU, sleep, hibernation and Modern Standby, a GPU
 reset, fast user switching, a laptop with two GPUs, integrated graphics (Intel, AMD),
@@ -362,8 +362,10 @@ ownership, texture names, limits. How the code keeps it:
 
 - **INF.** It sets the SDDL `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)`, `DeviceCharacteristics`
   `0x100` (`FILE_DEVICE_SECURE_OPEN`) and `UmdfImpersonationLevel = Identification`.
-  `EvtDeviceFileCreate` refuses an open with a name after the interface's path. Whether
-  these work under UMDF and IddCx is To check (O10).
+  `EvtDeviceFileCreate` refuses an open with a name after the interface's path
+  (`WdfFileObjectGetFileName` gives a name) with `STATUS_OBJECT_NAME_NOT_FOUND`; seen on
+  a real PC and the runner (#9). Whether the rest works under UMDF and IddCx is To
+  check (O10).
 - **Who calls.** On every gated call and at the first `VersionRequest`, the driver calls
   `WdfRequestImpersonate` at `SecurityIdentification` and reads `TokenUser` and
   `TokenSessionId` from the token (To check: O11). It never looks up the calling process
@@ -452,16 +454,17 @@ depends on it is merged.
    `OpenSharedResourceByName` (prostir-app/prostir#472). Seen on a real PC (#4): yes,
    all three, read and write, on a D3D11 device of the GPU the event names; a frame
    drawn on the monitor is in them, and the keyed mutex keeps a held texture unwritten.
-   The same on the CI runner's basic render adapter. With the Medium label (#10),
-   another process of the user opens a texture and a Low integrity one is refused.
+   The same on the CI runner's basic render adapter. With the Medium label (#10), a
+   Medium integrity process of the user opens a texture and a Low integrity one is
+   refused.
 9. The hardware cursor: when it may be set up, and what happens to a cursor larger than
    256 by 256. Seen on a real PC (#4): set up when the swap chain is assigned, it works;
    a cursor move gives a position and no frame, and the position plus the shape's hot
    spot is where the cursor points. On the CI runner Windows shows no cursor, and no cursor
    event comes. A larger cursor is not checked yet.
 10. The INF's security: whether the SDDL hinders IddCx or the display stack; whether
-    UMDF applies `FILE_DEVICE_SECURE_OPEN` and lets `EvtDeviceFileCreate` refuse a
-    trailing name; that a low integrity process opens for reading only, and an
+    UMDF applies `FILE_DEVICE_SECURE_OPEN`; `EvtDeviceFileCreate` refuses a trailing
+    name (seen, #9); that a low integrity process opens for reading only, and an
     AppContainer and a restricted token are refused.
 11. Whether `WdfRequestImpersonate` at `SecurityIdentification`, with
     `UmdfImpersonationLevel = Identification`, gives the caller's `TokenUser` and

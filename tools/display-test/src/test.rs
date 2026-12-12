@@ -666,6 +666,21 @@ fn all() -> Result<(), String> {
         .ok_or("the driver's interface is not there")?
         .clone();
 
+    // A name after the interface's path is refused (INTERFACE.md, section 11).
+    let named = Device::open_path(&format!("{path}\\extra"));
+    r.check(
+        "an open with a name after the interface's path is refused",
+        named
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.ends_with(&format!("error {ERROR_FILE_NOT_FOUND}"))),
+        match &named {
+            Ok(_) => "opened".to_string(),
+            Err(e) => e.clone(),
+        },
+    );
+    drop(named);
+
     // VERSION.
     let a = Device::open_path(&path)?;
     let mut out = [0u8; 64];

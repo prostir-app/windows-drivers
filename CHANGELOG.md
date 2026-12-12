@@ -35,3 +35,6 @@ speaks (INTERFACE.md).
   being written into the textures.
 - Control interface 1.1: `STATUS_RETRY` for an `ADD` whose handle's event space is
   full, on a handle of minor 1 or newer.
+- Prostir Display checks the session gate again before it releases a written texture,
+  and a closed gate no longer stops a swap chain's frames for good (#12).
+- Prostir Display refuses an open with a name after the interface's path (#9).

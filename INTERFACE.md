@@ -62,7 +62,8 @@ monitors. A handle sees and changes only its own monitors.
   `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING` and
   `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, the path
   exactly as `CM_Get_Device_Interface_List` gives it. The driver refuses an open with
-  anything after that path (section 11). Identification lets the driver read who calls,
+  anything after that path with `STATUS_OBJECT_NAME_NOT_FOUND` (`ERROR_FILE_NOT_FOUND`,
+  2; section 11). Identification lets the driver read who calls,
   and nothing more.
 - The program MUST bind the handle to an I/O completion port
   (`CreateIoCompletionPort`) before its first `WAIT_EVENT`. Windows cancels a thread's
@@ -530,11 +531,12 @@ The driver keeps a handle's events in a fixed space and never waits for the prog
 - A newer `Arrived` replaces an undelivered older one of the same monitor: the newest
   CCD ids count.
 - `Textures`, `Arrived` and `Gone` are never dropped otherwise.
-- A monitor's events can reach the program before its `ADD` answers (Windows may give
-  the monitor a swap chain while it makes it, and a completion port keeps no order). The
-  program MUST hold events for a monitor id it does not know yet until that `ADD`
-  answers. The driver holds them until the `ADD` is about to answer, which makes this
-  rare, but does not promise the order (the owner's decision on #10).
+- A monitor's events can reach the program before its `ADD` answers: Windows may give
+  the monitor a swap chain while it makes it, and then its first events are released
+  and complete waiting `WAIT_EVENT` calls just before the `ADD` completes, so they
+  normally arrive first; a completion port keeps no order either way. The program MUST
+  hold events for a monitor id it does not know yet until that `ADD` answers (the
+  owner's decision on #10).
 - The space has 32 places (twice `max_monitors`). A monitor takes one from its `ADD`
   until it is removed, or until its `Gone` is delivered. A program that reads no events
   while its monitors fail fills them, and its next `ADD` gets `STATUS_RETRY` (on a
@@ -661,7 +663,8 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
 - **Who can open it.** The INF's SDDL, `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)`, lets in SYSTEM
   and interactive users only, and the INF sets `DeviceCharacteristics` to `0x100`
   (`FILE_DEVICE_SECURE_OPEN`), so the same check applies to any name below the device.
-  The driver refuses an open with a name after the interface's path. Per caller:
+  The driver refuses an open with a name after the interface's path
+  (`STATUS_OBJECT_NAME_NOT_FOUND`); seen on a real PC (#9). Per caller:
 
   | Caller | Outcome |
   |---|---|
@@ -705,9 +708,9 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   `DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE` and nothing more (no
   `WRITE_DAC`, no `DELETE`). Its SACL has a Medium mandatory label with no-read-up and
   no-write-up, so a process of the same user at Low integrity (a sandboxed browser tab,
-  for example) cannot open the texture, not even for reading. Seen on a real PC (#10):
-  another process of the user opens a texture, a Low integrity one is refused. The
-  name's random part keeps another process from making an object of that name first
+  for example) cannot open the texture, not even for reading. Seen on a real PC (#10,
+  #12): a Medium integrity process of the user opens a texture, a Low integrity one is
+  refused. The name's random part keeps another process from making an object of that name first
   (the owner's decision on #10).
 - **Input.** Every length is checked against the buffer before a byte is read, every
   field against its range, and the name byte by byte. Nothing is allocated from a size

@@ -17,7 +17,9 @@
 use core::ffi::c_void;
 use std::thread::JoinHandle;
 
-use prostir_display_core::{Frame, NewShape, Ring, SID_MAX, Sid, Textures};
+use prostir_display_core::{
+    Acquired, Begin, Frame, NewShape, Ring, SID_MAX, Sid, Slots, Textures, Written,
+};
 use prostir_driver_interface::Luid;
 use prostir_driver_interface::display::{
     ADD_CURSOR_IN_FRAME, CURSOR_ALPHA, CURSOR_MASKED_COLOR, CURSOR_MAX_SIDE, TEXTURE_NAME_MAX,
@@ -588,13 +590,6 @@ impl Copier {
         if self.failed {
             return Copied::Dropped;
         }
-        // The session gate, before a texture is written: a program of a session that
-        // left the console may still have the textures open. They are closed here, and
-        // a new set is made if the gate opens again.
-        if !driver.may_copy(id) {
-            self.set = None;
-            return Copied::Dropped;
-        }
         let Some(source) = surface.query(&IID_ID3D11_TEXTURE2D) else {
             return Copied::Dropped;
         };
@@ -613,7 +608,7 @@ impl Copier {
         if stale {
             self.set = None;
             match make_set(driver, id, d3d, desc.width, desc.height) {
-                Some((set, names)) => {
+                Made::Set(set, names) => {
                     driver.post_textures(
                         id,
                         Textures {
@@ -625,7 +620,10 @@ impl Copier {
                     );
                     self.set = Some(set);
                 }
-                None => {
+                // The gate is closed or the monitor is going: no set now, and a later
+                // frame tries again if the gate opens.
+                Made::Not => return Copied::Dropped,
+                Made::Failed => {
                     self.failed = true;
                     return Copied::Dropped;
                 }
@@ -634,66 +632,113 @@ impl Copier {
         let Some(set) = self.set.as_mut() else {
             return Copied::Dropped;
         };
-        let mut taken = None;
-        for t in set.ring.tries() {
-            let Some(texture) = set.textures.get(t.slot) else {
-                continue;
-            };
-            // SAFETY: an `IDXGIKeyedMutex` has `AcquireSync` in that slot.
-            let acquire: AcquireSync = unsafe { method(texture.mutex.0, ACQUIRE_SYNC) };
-            // SAFETY: the keyed mutex is live; a timeout of 0 never blocks.
-            let hr = unsafe { acquire(texture.mutex.0, t.key, 0) };
-            match hr {
-                0 => {
-                    taken = Some(t.slot);
-                    break;
-                }
-                HR_WAIT_TIMEOUT => {}
-                // Abandoned, or the device lost: this generation is done.
-                HR_WAIT_ABANDONED => return Copied::Lost,
-                hr if hr < 0 => return Copied::Lost,
-                _ => {}
+        let mut slots = Writing {
+            textures: &set.textures,
+            context: &d3d.context,
+            source: &source,
+        };
+        match driver.write_frame(id, &mut set.ring, &mut set.number, &mut slots) {
+            Written::Into { slot, number } => Copied::Into {
+                generation: set.generation,
+                slot,
+                number,
+            },
+            Written::Dropped => Copied::Dropped,
+            Written::Lost => Copied::Lost,
+            // The session gate (INTERFACE.md, section 11): a program of a session that
+            // left the console may still have the textures open. They are closed here,
+            // a texture still acquired among them, which that program sees as
+            // abandoned; a new set is made if the gate opens again.
+            Written::GateClosed => {
+                self.set = None;
+                Copied::Dropped
             }
-        }
-        // The program holds all three: the frame is dropped, the newest wins.
-        let Some(slot) = taken else {
-            return Copied::Dropped;
-        };
-        let Some(texture) = set.textures.get(slot) else {
-            return Copied::Dropped;
-        };
-        // SAFETY: an `ID3D11DeviceContext` has `CopyResource` in that slot.
-        let copy: CopyResource = unsafe { method(d3d.context.0, COPY_RESOURCE) };
-        // SAFETY: the immediate context of the device both textures are on (the swap
-        // chain renders on it), used by this thread alone; the texture is acquired.
-        unsafe { copy(d3d.context.0, texture.texture.0, source.0) };
-        set.number = set.number.saturating_add(1);
-        // SAFETY: an `IDXGIKeyedMutex` has `ReleaseSync` in that slot.
-        let release: ReleaseSync = unsafe { method(texture.mutex.0, RELEASE_SYNC) };
-        // SAFETY: the keyed mutex is live, and this thread acquired it above.
-        let hr = unsafe { release(texture.mutex.0, set.number) };
-        if hr < 0 {
-            return Copied::Lost;
-        }
-        set.ring.wrote(slot, set.number);
-        Copied::Into {
-            generation: set.generation,
-            slot,
-            number: set.number,
         }
     }
 }
 
+/// One frame's copy into a set's textures, for `core`'s `write_frame`.
+struct Writing<'a> {
+    textures: &'a [Texture],
+    context: &'a Com,
+    source: &'a Com,
+}
+
+impl Slots for Writing<'_> {
+    fn acquire(&mut self, slot: usize, key: u64) -> Acquired {
+        let Some(texture) = self.textures.get(slot) else {
+            return Acquired::Busy;
+        };
+        // SAFETY: an `IDXGIKeyedMutex` has `AcquireSync` in that slot.
+        let acquire: AcquireSync = unsafe { method(texture.mutex.0, ACQUIRE_SYNC) };
+        // SAFETY: the keyed mutex is live; a timeout of 0 never blocks.
+        let hr = unsafe { acquire(texture.mutex.0, key, 0) };
+        match hr {
+            0 => Acquired::Taken,
+            // Checked by hand: `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes.
+            HR_WAIT_TIMEOUT => Acquired::Busy,
+            HR_WAIT_ABANDONED => Acquired::Lost,
+            hr if hr < 0 => Acquired::Lost,
+            _ => Acquired::Busy,
+        }
+    }
+
+    fn copy(&mut self, slot: usize) {
+        let Some(texture) = self.textures.get(slot) else {
+            return;
+        };
+        // SAFETY: an `ID3D11DeviceContext` has `CopyResource` in that slot.
+        let copy: CopyResource = unsafe { method(self.context.0, COPY_RESOURCE) };
+        // SAFETY: the immediate context of the device both textures are on (the swap
+        // chain renders on it), used by this thread alone; the texture is acquired.
+        unsafe { copy(self.context.0, texture.texture.0, self.source.0) };
+    }
+
+    fn release(&mut self, slot: usize, key: u64) -> bool {
+        let Some(texture) = self.textures.get(slot) else {
+            return false;
+        };
+        // SAFETY: an `IDXGIKeyedMutex` has `ReleaseSync` in that slot.
+        let release: ReleaseSync = unsafe { method(texture.mutex.0, RELEASE_SYNC) };
+        // SAFETY: the keyed mutex is live, and this thread acquired it.
+        unsafe { release(texture.mutex.0, key) >= 0 }
+    }
+}
+
+/// What [`make_set`] made.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made once per set and taken apart at once, on the stack"
+)]
+enum Made {
+    Set(Set, [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING]),
+    /// Nothing now: the session gate is closed, or the monitor is going.
+    Not,
+    /// The textures could not be made.
+    Failed,
+}
+
 /// Makes a new ring of textures for monitor `id`, and their names.
-fn make_set(
-    driver: &ProstirDriver,
-    id: u32,
+fn make_set(driver: &ProstirDriver, id: u32, d3d: &Direct3D, width: u32, height: u32) -> Made {
+    let (generation, user) = match driver.textures_begin(id) {
+        Begin::Make { generation, user } => (generation, user),
+        Begin::Gone | Begin::GateClosed => return Made::Not,
+    };
+    match make_textures(d3d, generation, &user, width, height) {
+        Some((set, names)) => Made::Set(set, names),
+        None => Made::Failed,
+    }
+}
+
+/// The textures of a set, generation `generation`, for `user` alone.
+fn make_textures(
     d3d: &Direct3D,
+    generation: u32,
+    user: &Sid,
     width: u32,
     height: u32,
 ) -> Option<(Set, [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING])> {
-    let (generation, user) = driver.textures_begin(id)?;
-    let security = Security::for_user(&user)?;
+    let security = Security::for_user(user)?;
     let desc = TextureDesc {
         width,
         height,

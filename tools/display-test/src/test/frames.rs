@@ -747,16 +747,16 @@ pub(super) fn frames_and_cursor(r: &mut Report, path: &str) -> Result<(), String
         return Ok(());
     }
 
-    // The mandatory label: another process of the user opens a texture by name, but not
-    // at Low integrity, not even for reading.
+    // The mandatory label: a Medium integrity process of the user opens a texture by
+    // name; a Low integrity one cannot, not even for reading.
     let name = super::from_wide(&names[0]);
-    let medium = open_in_child(false, adapter_luid, &name);
+    let medium = open_in_child(MEDIUM_LABEL, adapter_luid, &name);
     r.check(
-        "a texture opens by name in another process of the user",
+        "a texture opens by name in a Medium integrity process of the user",
         medium == Ok(OPENED),
         format!("{medium:?}"),
     );
-    let low = open_in_child(true, adapter_luid, &name);
+    let low = open_in_child(LOW_LABEL, adapter_luid, &name);
     r.check(
         "a Low integrity process of the user cannot open a texture, even for reading",
         low == Ok(DENIED),
@@ -1071,9 +1071,11 @@ fn open_by_name(name: &str) -> u32 {
     bits
 }
 
-/// Runs `open-texture` in a child process of the same user, at Low integrity if `low`;
-/// its exit code.
-fn open_in_child(low: bool, luid: Luid, name: &str) -> Result<u32, String> {
+/// Runs `open-texture` in a child process of the same user, at the integrity level of
+/// the mandatory label `level` (`MEDIUM_LABEL` or `LOW_LABEL`); its exit code. Medium is
+/// set even where the test runs higher (elevated, as on the runner), so that the
+/// control child shows what a Medium process gets.
+fn open_in_child(level: [u8; 12], luid: Luid, name: &str) -> Result<u32, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let args = [
         "open-texture".to_string(),
@@ -1081,17 +1083,7 @@ fn open_in_child(low: bool, luid: Luid, name: &str) -> Result<u32, String> {
         luid.high.to_string(),
         name.to_string(),
     ];
-    if !low {
-        let status = std::process::Command::new(exe)
-            .args(&args)
-            .status()
-            .map_err(|e| e.to_string())?;
-        return status
-            .code()
-            .and_then(|c| u32::try_from(c).ok())
-            .ok_or("no exit code".to_string());
-    }
-    let token = Token::low()?;
+    let token = Token::at(level)?;
     let mut line = super::wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -1181,8 +1173,9 @@ impl Drop for Token {
 }
 
 impl Token {
-    /// A copy of this process's token at Low integrity.
-    fn low() -> Result<Self, String> {
+    /// A copy of this process's token at the integrity level of label `level`, which
+    /// is not above this process's own.
+    fn at(level: [u8; 12]) -> Result<Self, String> {
         let mut own = core::ptr::null_mut();
         // SAFETY: this process's pseudo handle; `own` lives through the call.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_FOR_CHILD, &mut own) } == 0 {
@@ -1205,7 +1198,7 @@ impl Token {
             return Err("DuplicateTokenEx failed".to_string());
         }
         let token = Self(copy);
-        let mut sid = LOW_LABEL;
+        let mut sid = level;
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: sid.as_mut_ptr().cast(),

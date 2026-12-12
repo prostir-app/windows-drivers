@@ -11,8 +11,8 @@
 use prostir_display_core::{HandleId, MAX_MONITORS, listed_timings};
 use wdk_sys::{
     FILE_WRITE_DATA, GENERIC_ALL, GENERIC_WRITE, NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS, WDF_POWER_DEVICE_STATE, WDF_REQUEST_PARAMETERS, WDFDEVICE, WDFFILEOBJECT,
-    WDFREQUEST, WDFWORKITEM, call_unsafe_wdf_function_binding,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, WDF_POWER_DEVICE_STATE, WDF_REQUEST_PARAMETERS,
+    WDFDEVICE, WDFFILEOBJECT, WDFREQUEST, WDFWORKITEM, call_unsafe_wdf_function_binding,
 };
 
 use crate::device::{self, ADAPTER_CONTEXT, Adapter, FILE_CONTEXT, monitor_mode, target_mode};
@@ -294,11 +294,28 @@ pub(crate) extern "C" fn sweep_sessions(work: WDFWORKITEM) {
     }
 }
 
-/// A handle to the control interface opens. It is marked if it was opened for writing:
-/// only such a handle gets state at `VERSION` (INTERFACE.md, section 11). Windows
-/// itself refuses the other calls on a handle without write access, by the access
-/// bits of their codes.
+/// A handle to the control interface opens. An open with a name after the interface's
+/// path is refused with `STATUS_OBJECT_NAME_NOT_FOUND`: the device has no names below
+/// it (INTERFACE.md, sections 2 and 11). A handle is marked if it was opened for
+/// writing: only such a handle gets state at `VERSION` (section 11). Windows itself
+/// refuses the other calls on a handle without write access, by the access bits of
+/// their codes.
 pub(crate) extern "C" fn file_create(_device: WDFDEVICE, request: WDFREQUEST, file: WDFFILEOBJECT) {
+    // SAFETY: the file object of this create, live while it is not completed.
+    let name = unsafe { call_unsafe_wdf_function_binding!(WdfFileObjectGetFileName, file) };
+    // SAFETY: WDF's string of the file object, or null for no name; only its length is
+    // read.
+    if unsafe { name.as_ref() }.is_some_and(|n| n.Length != 0) {
+        // SAFETY: the request is completed once, here, and nothing else is done with it.
+        unsafe {
+            call_unsafe_wdf_function_binding!(
+                WdfRequestComplete,
+                request,
+                STATUS_OBJECT_NAME_NOT_FOUND
+            );
+        };
+        return;
+    }
     let mut parameters = WDF_REQUEST_PARAMETERS {
         Size: size_of::<WDF_REQUEST_PARAMETERS>() as u16,
         ..WDF_REQUEST_PARAMETERS::default()
