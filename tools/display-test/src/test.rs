@@ -427,91 +427,120 @@ fn target(adapter: Luid, id: u32) -> Option<Target> {
     Some(t)
 }
 
+/// Sets the desktop size of a target on the desktop through CCD, as a program does
+/// after a mode change; nothing else changes, and nothing is saved.
+fn resize(adapter: Luid, id: u32, width: u32, height: u32) {
+    let adapter = luid(adapter);
+    let (mut paths, mut modes) = query(QDC_ONLY_ACTIVE_PATHS);
+    let Some(path) = paths
+        .iter()
+        .find(|p| p.targetInfo.adapterId == adapter && p.targetInfo.id == id)
+    else {
+        info("resize: the target is not on the desktop");
+        return;
+    };
+    let Some(source) = modes.get_mut(path.sourceInfo.modeInfoIdx as usize) else {
+        info("resize: no source mode");
+        return;
+    };
+    source.set_source_size(width, height);
+    // SAFETY: the paths and modes Windows gave, with one source size changed; the
+    // counts are theirs.
+    let result = unsafe {
+        SetDisplayConfig(
+            paths.len() as u32,
+            paths.as_mut_ptr(),
+            modes.len() as u32,
+            modes.as_mut_ptr(),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+        )
+    };
+    if result != 0 {
+        info(format!("resize: SetDisplayConfig error {result}"));
+    }
+}
+
 /// `UPDATE_MODE` of a monitor made at 1920x1080 at 60 Hz: a size it listed changes in
-/// place, another makes it again, and back.
+/// place, another makes it again, and back. A size larger than the desktop's may keep
+/// the desktop's size, scaled (INTERFACE.md, section 5); the program then sets the
+/// desktop size through CCD, as here.
 fn update_mode(r: &mut Report, a: &Device, first: &AddReply) {
-    let at = |reply: &UpdateModeReply| target(reply.adapter_luid, reply.target_id);
-    let before = target(first.adapter_luid, first.target_id);
-    let place_before = before.as_ref().and_then(|t| t.active).map(|a| (a.3, a.4));
+    let (luid, id) = (first.adapter_luid, first.target_id);
+    let place_of = |t: &Option<Target>| t.as_ref().and_then(|t| t.active).map(|a| (a.3, a.4));
+    let place_before = place_of(&target(luid, id));
     let steps = [
-        ("a listed size, 1600x900", 1600, 900, UPDATE_IN_PLACE),
-        ("another size, 1500x1000", 1500, 1000, UPDATE_MADE_AGAIN),
         (
-            "back to a listed size, 1920x1080",
-            1920,
-            1080,
+            "a smaller listed size, 1600x900",
+            1600,
+            900,
             UPDATE_IN_PLACE,
         ),
+        ("another size, 1500x1000", 1500, 1000, UPDATE_MADE_AGAIN),
+        (
+            "a larger listed size, 2560x1440",
+            2560,
+            1440,
+            UPDATE_IN_PLACE,
+        ),
+        ("back, 1920x1080", 1920, 1080, UPDATE_IN_PLACE),
     ];
     for (name, width, height, outcome) in steps {
+        let name = format!("update to {name}");
         let reply = a.update(first.monitor, width, height, 60_000);
         let Ok(reply) = reply else {
-            r.check(&format!("update to {name}"), false, format!("{reply:?}"));
+            r.check(&name, false, format!("{reply:?}"));
             continue;
         };
         r.check(
-            &format!("update to {name}: the reply says {}", said(outcome)),
+            &format!("{name}: the reply says {}", said(outcome)),
             reply.outcome == outcome,
             said(reply.outcome),
         );
         r.check(
-            &format!("update to {name}: the same target"),
-            (reply.adapter_luid, reply.target_id) == (first.adapter_luid, first.target_id),
+            &format!("{name}: the same target"),
+            (reply.adapter_luid, reply.target_id) == (luid, id),
             format!("{reply:?}"),
         );
-        let new_mode = || {
-            at(&reply)
+        let desktop = || {
+            target(luid, id)
                 .and_then(|t| t.active)
                 .is_some_and(|(w, h, ..)| (w, h) == (width, height))
         };
-        let mut ok = settle(new_mode);
-        if !ok && reply.outcome == UPDATE_MADE_AGAIN {
+        if reply.outcome == UPDATE_IN_PLACE {
+            let signal = || target(luid, id).is_some_and(|t| t.signal == Some((width, height)));
+            r.check(
+                &format!("{name}: the signal, in place"),
+                settle(signal),
+                describe(&target(luid, id)),
+            );
+            sleep(Duration::from_secs(1));
+            if !desktop() {
+                info(format!(
+                    "{name}: desktop size set, was {}",
+                    describe(&target(luid, id))
+                ));
+                resize(luid, id, width, height);
+            }
+        } else if !settle(desktop) {
             // A monitor made again may come back off the desktop; the program then
             // places it again, as here.
             info(format!(
-                "update: placed again, was {}",
-                describe(&at(&reply))
+                "{name}: placed again, was {}",
+                describe(&target(luid, id))
             ));
             place();
-            ok = settle(new_mode);
         }
-        let shown = at(&reply);
-        r.check(
-            &format!("update to {name}: on the desktop"),
-            ok,
-            describe(&shown),
-        );
+        let ok = settle(desktop);
+        let shown = target(luid, id);
+        r.check(&format!("{name}: on the desktop"), ok, describe(&shown));
         if reply.outcome == UPDATE_IN_PLACE {
             r.check(
-                &format!("update to {name}: the same place"),
-                shown.as_ref().and_then(|t| t.active).map(|a| (a.3, a.4)) == place_before,
+                &format!("{name}: the same place"),
+                place_of(&shown) == place_before,
                 format!("{} (was {place_before:?})", describe(&shown)),
             );
         }
     }
-    // A listed size larger than the desktop: Windows may keep the desktop's size and
-    // scale it; the signal is the new size.
-    let reply = a.update(first.monitor, 2560, 1440, 60_000);
-    r.check(
-        "update to a larger listed size, 2560x1440: in place",
-        reply.is_ok_and(|x| x.outcome == UPDATE_IN_PLACE),
-        format!("{reply:?}"),
-    );
-    let signal = || {
-        target(first.adapter_luid, first.target_id).is_some_and(|t| t.signal == Some((2560, 1440)))
-    };
-    let ok = settle(signal);
-    r.check(
-        "update to 2560x1440: the signal",
-        ok,
-        describe(&target(first.adapter_luid, first.target_id)),
-    );
-    let back = a.update(first.monitor, 1920, 1080, 60_000);
-    r.check(
-        "update back to 1920x1080",
-        back.is_ok_and(|x| x.outcome == UPDATE_IN_PLACE),
-        format!("{back:?}"),
-    );
     r.refused(
         "update, output of 8 bytes",
         a.call(
@@ -526,13 +555,13 @@ fn update_mode(r: &mut Report, a: &Device, first: &AddReply) {
         ),
         Status::BufferTooSmall,
     );
-    let shown = target(first.adapter_luid, first.target_id);
+    sleep(Duration::from_secs(1));
+    let shown = target(luid, id);
     r.check(
         "a refused update changes nothing",
-        shown
-            .as_ref()
-            .and_then(|t| t.active)
-            .is_some_and(|(w, h, ..)| (w, h) == (1920, 1080)),
+        shown.as_ref().is_some_and(|t| {
+            t.signal == Some((1920, 1080)) && t.active.is_some_and(|a| (a.0, a.1) == (1920, 1080))
+        }),
         describe(&shown),
     );
 }

@@ -985,7 +985,9 @@ fn refresh_mhz(t: &Timing) -> Option<u32> {
     let pixels = h_total.checked_mul(v_total).filter(|&p| p > 0)?;
     // 10 kHz is 10^7 millihertz per pixel of a frame.
     let rate = u64::from(t.clock_10khz).checked_mul(10_000_000)?;
-    let rounded = rate.checked_add(pixels.checked_div(2)?)?.checked_div(pixels)?;
+    let rounded = rate
+        .checked_add(pixels.checked_div(2)?)?
+        .checked_div(pixels)?;
     u32::try_from(rounded).ok().filter(|&r| r > 0)
 }
 

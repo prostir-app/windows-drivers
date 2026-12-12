@@ -156,6 +156,11 @@ impl DISPLAYCONFIG_MODE_INFO {
             t.vSyncFreq.Numerator as i32,
         )
     }
+
+    /// Sets `sourceMode`'s width and height, keeping the rest.
+    pub fn set_source_size(&mut self, width: u32, height: u32) {
+        self.targetMode.pixelRate = u64::from(width) | (u64::from(height) << 32);
+    }
 }
 
 #[repr(C)]
