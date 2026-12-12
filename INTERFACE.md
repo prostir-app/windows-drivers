@@ -381,7 +381,8 @@ It MUST also refuse:
   `STATUS_NOT_SUPPORTED`;
 - a `serial` that a live monitor of any handle already has:
   `STATUS_OBJECT_NAME_COLLISION`;
-- an `ADD` when `max_monitors` monitors exist: `STATUS_QUOTA_EXCEEDED`;
+- an `ADD` when `max_monitors` monitors exist, or when the handle's event space is full
+  (section 6): `STATUS_QUOTA_EXCEEDED`;
 - an `ADD` that fails the session gate (section 11): `STATUS_ACCESS_DENIED`;
 - an `ADD` while the adapter is not started (at start, during sleep):
   `STATUS_DEVICE_NOT_READY`. The program SHOULD try again after a pause, from 100 ms up
@@ -402,7 +403,7 @@ The same mode rules as `ADD` apply, with the same statuses, and a call refused f
 changes nothing. A monitor the handle does not own gets `STATUS_NOT_FOUND`; a call while
 the adapter is not started, or during which it stops (sleep), gets
 `STATUS_DEVICE_NOT_READY`, and the monitor comes back with its old mode when the adapter
-starts (an `Arrived` event, #4); the session gate (section 11) applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_PLACE`.
+starts (an `Arrived` event); the session gate (section 11) applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_PLACE`.
 
 A monitor lists to Windows, when it is made, its own mode and a fixed set of other sizes
 at the same refresh rate (ARCHITECTURE.md, section 4, has the list). Windows takes that
@@ -435,8 +436,7 @@ as `UPDATE_MADE_AGAIN` (section 4).
 
 The call fails in two cases. An in-place change that Windows refuses changes nothing.
 When neither the new mode nor the old one can be made again, the monitor is gone: the
-call fails, the id is dead, and a `Gone` event with `GONE_FAILED` says so (once events
-come, #4).
+call fails, the id is dead, and a `Gone` event with `GONE_FAILED` says so.
 
 ### REMOVE
 
@@ -471,6 +471,10 @@ MUST bind the handle to a completion port (section 2) so that a thread ending do
 cancel them: a cancelled `WAIT_EVENT` MAY be taken as the handle closing
 (ARCHITECTURE.md, "When IddCx does not pass the file cleanup"). A handle's event space
 is made at its first `ADD`.
+
+Under UMDF every call is pending at first, so a `WAIT_EVENT` that is refused (the 9th,
+for example) may fail through the completion port rather than at once; the program
+treats both alike.
 
 ### CURSOR_SHAPE
 
@@ -516,7 +520,15 @@ The driver keeps a handle's events in a fixed space and never waits for the prog
   newest position and shape id.
 - A newer `Textures` replaces an undelivered older one of the same monitor, and drops
   its undelivered `Frame`.
+- A newer `Arrived` replaces an undelivered older one of the same monitor: the newest
+  CCD ids count.
 - `Textures`, `Arrived` and `Gone` are never dropped otherwise.
+- A monitor's events wait until its `ADD` has answered, so that the program knows the
+  id first (Windows may give the monitor a swap chain while it makes it).
+- The space has 32 places (twice `max_monitors`). A monitor takes one from its `ADD`
+  until it is removed, or until its `Gone` is delivered. A program that reads no events
+  while its monitors fail fills them, and its next `ADD` gets `STATUS_QUOTA_EXCEEDED`
+  until it reads them.
 - Events of different monitors take turns. `Gone`, `Arrived` and `Textures` go before
   `Cursor`, and `Cursor` before `Frame`.
 
@@ -535,8 +547,8 @@ old frame from a new one.
 - The names are opaque to the program: at most 63 UTF-16 units and a zero. Each starts
   with `Global\`, because the driver host runs in session 0 and the program in the
   user's session. The driver MUST make them unguessable (a random part of at least 64
-  bits) and give access only to the handle's user (section 11). Whether such names open
-  in the user's session is To check on a real PC.
+  bits) and give access only to the handle's user (section 11). Such names open in the
+  user's session: seen on a real PC (#4).
 - The program opens each texture with `ID3D11Device1::OpenSharedResourceByName`, read
   and write access, on a D3D11 device made on the adapter with `Textures.adapter_luid`.
 
@@ -703,6 +715,6 @@ which it could already capture. An administrator can do anything on the PC.
   (`UPDATE_OLD_MODE_RESTORED`, a success); the monitor keeps its place only in place;
   an unknown outcome reads as `UPDATE_MADE_AGAIN`.
 
-This build of the driver (#3) answers `WAIT_EVENT` and `CURSOR_SHAPE` with
-`STATUS_NOT_IMPLEMENTED` until #4 adds them. That is a fact of this build, not part of
-1.0, and no driver ships to people before #4.
+  Amended again before release: a newer `Arrived` replaces an undelivered older one; a
+  monitor's events wait until its `ADD` has answered; a handle's event space has 32
+  places, and an `ADD` that finds them full gets `STATUS_QUOTA_EXCEEDED`.
