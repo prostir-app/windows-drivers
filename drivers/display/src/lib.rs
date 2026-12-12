@@ -36,6 +36,11 @@ pub(crate) const DRIVER_VERSION: [u16; 3] = [
 ];
 
 /// A decimal number from Cargo's version parts.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "used only at compile time, where a panic is a build error"
+)]
 const fn number(digits: &str) -> u16 {
     let digits = digits.as_bytes();
     let mut n = 0;

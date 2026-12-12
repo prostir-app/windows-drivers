@@ -27,6 +27,11 @@ use crate::iddcx::{
 };
 
 /// A wide string with its closing zero, from ASCII, at compile time.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "used only at compile time, where a panic is a build error"
+)]
 const fn wide<const N: usize>(text: &str) -> [u16; N] {
     let bytes = text.as_bytes();
     let mut out = [0; N];
