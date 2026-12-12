@@ -44,7 +44,7 @@ struct Token(HANDLE);
 impl Drop for Token {
     fn drop(&mut self) {
         // SAFETY: the handle came from `OpenThreadToken` and is closed once, here.
-        unsafe { wdk_sys::CloseHandle(self.0) };
+        unsafe { wdk_sys::windows::CloseHandle(self.0) };
     }
 }
 
@@ -54,7 +54,12 @@ fn read_token() -> Option<Caller> {
     // access check uses the driver host's own token, since an identification token
     // cannot open objects.
     let opened = unsafe {
-        wdk_sys::OpenThreadToken(wdk_sys::GetCurrentThread(), TOKEN_QUERY, 1, &raw mut handle)
+        wdk_sys::windows::OpenThreadToken(
+            wdk_sys::windows::GetCurrentThread(),
+            TOKEN_QUERY,
+            1,
+            &raw mut handle,
+        )
     };
     if opened == 0 || handle.is_null() {
         return None;
@@ -67,7 +72,7 @@ fn read_token() -> Option<Caller> {
     let mut written: DWORD = 0;
     // SAFETY: the buffer is writable for `size` bytes and aligned for `TOKEN_USER`.
     let ok = unsafe {
-        wdk_sys::GetTokenInformation(
+        wdk_sys::windows::GetTokenInformation(
             token.0,
             _TOKEN_INFORMATION_CLASS::TokenUser,
             user.as_mut_ptr().cast(),
@@ -95,7 +100,7 @@ fn read_token() -> Option<Caller> {
     let mut session: DWORD = 0;
     // SAFETY: a `DWORD` to write into, of the size given.
     let ok = unsafe {
-        wdk_sys::GetTokenInformation(
+        wdk_sys::windows::GetTokenInformation(
             token.0,
             _TOKEN_INFORMATION_CLASS::TokenSessionId,
             (&raw mut session).cast(),

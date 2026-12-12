@@ -2,7 +2,12 @@
 //! Windows SDK's headers (`cfgmgr32.h`, `fileapi.h`, `ioapiset.h`, `wingdi.h`,
 //! `winuser.h`), so the test needs no dependency.
 
-#![allow(non_snake_case, non_camel_case_types, reason = "Windows' own names")]
+#![allow(
+    non_snake_case,
+    non_camel_case_types,
+    dead_code,
+    reason = "Windows' own names, declared as the headers have them"
+)]
 
 use core::ffi::c_void;
 

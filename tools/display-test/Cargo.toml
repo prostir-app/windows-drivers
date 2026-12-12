@@ -9,5 +9,6 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
-[dependencies]
+# Only the Windows build talks to the driver.
+[target.'cfg(windows)'.dependencies]
 prostir-driver-interface.workspace = true

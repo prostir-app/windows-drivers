@@ -350,7 +350,7 @@ impl Idd for Windows {
 
     fn console_session(&self) -> Option<u32> {
         // SAFETY: no arguments; it reads the console session.
-        let session = unsafe { wdk_sys::WTSGetActiveConsoleSessionId() };
+        let session = unsafe { wdk_sys::windows::WTSGetActiveConsoleSessionId() };
         // 0xFFFFFFFF: no session is attached to the console (it is switching).
         (session != u32::MAX).then_some(session)
     }
