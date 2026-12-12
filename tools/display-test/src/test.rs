@@ -461,9 +461,9 @@ fn resize(adapter: Luid, id: u32, width: u32, height: u32) {
 }
 
 /// `UPDATE_MODE` of a monitor made at 1920x1080 at 60 Hz: a size it listed changes in
-/// place, another makes it again, and back. A size larger than the desktop's may keep
-/// the desktop's size, scaled (INTERFACE.md, section 5); the program then sets the
-/// desktop size through CCD, as here.
+/// place, another makes it again, and back. Windows may keep the desktop's old size,
+/// scaled (INTERFACE.md, section 5); the program then sets the desktop size through
+/// CCD, as here.
 fn update_mode(r: &mut Report, a: &Device, first: &AddReply) {
     let (luid, id) = (first.adapter_luid, first.target_id);
     let place_of = |t: &Option<Target>| t.as_ref().and_then(|t| t.active).map(|a| (a.3, a.4));

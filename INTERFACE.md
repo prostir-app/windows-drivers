@@ -407,8 +407,9 @@ list only then. So the change is one of two, and the reply's `outcome` says whic
 
 - `UPDATE_IN_PLACE`: the new mode has a listed size and the same refresh rate. Windows
   changed the mode in place: the monitor keeps its target, its place on the desktop and
-  its windows. A listed size larger than the desktop's may keep the desktop's size,
-  scaled to the new mode, until the program sets it through CCD. The refresh rate is
+  its windows. Windows may keep the desktop's old size, scaled to the new mode, until
+  the program sets the size through CCD (seen for a larger size on a real PC, and for
+  a smaller one too on the CI runner). The refresh rate is
   the monitor's, read back from its EDID timing: it may differ from the one asked for by
   up to 0.15 %, much less for usual modes.
 - `UPDATE_MADE_AGAIN`: any other mode. The monitor left Windows and came back with the
