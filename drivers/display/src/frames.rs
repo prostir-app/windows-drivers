@@ -706,6 +706,10 @@ impl Slots for Writing<'_> {
 }
 
 /// What [`make_set`] made.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made once per set and taken apart at once, on the stack"
+)]
 enum Made {
     Set(Set, [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING]),
     /// Nothing now: the session gate is closed, or the monitor is going.
