@@ -201,7 +201,7 @@ of the interface crate MUST check this over arbitrary bytes.
 
 #[repr(C)] pub struct UpdateModeReply {                                  // 1.0 size 20
     pub size: u32,              //  0
-    pub outcome: u32,           //  4  UPDATE_IN_PLACE or UPDATE_MADE_AGAIN
+    pub outcome: u32,           //  4  UPDATE_* number
     pub adapter_luid: Luid,     //  8  as in AddReply, now
     pub target_id: u32,         // 16  as in AddReply, now
 }
@@ -274,6 +274,7 @@ Constants of 1.0:
 | `ADD_CURSOR_IN_FRAME` | `1 << 1` | No hardware cursor: Windows draws the cursor into the frames. |
 | `UPDATE_IN_PLACE` | 1 | `UPDATE_MODE` changed the mode in place. |
 | `UPDATE_MADE_AGAIN` | 2 | `UPDATE_MODE` made the monitor again with the new mode. |
+| `UPDATE_OLD_MODE_RESTORED` | 3 | Windows refused the new mode; `UPDATE_MODE` made the monitor again with its old mode. |
 | `EVENT_FRAME` | 1 | A new frame. |
 | `EVENT_CURSOR` | 2 | The cursor moved or changed. |
 | `EVENT_TEXTURES` | 3 | A new set of textures. |
@@ -404,7 +405,7 @@ applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_
 
 A monitor lists to Windows, when it is made, its own mode and a fixed set of other sizes
 at the same refresh rate (ARCHITECTURE.md, section 4, has the list). Windows takes that
-list only then. So the change is one of two, and the reply's `outcome` says which:
+list only then. So the change is one of three, and the reply's `outcome` says which:
 
 - `UPDATE_IN_PLACE`: the new mode has a listed size and the same refresh rate. Windows
   changed the mode in place: the monitor keeps its target, its place on the desktop and
@@ -417,18 +418,24 @@ list only then. So the change is one of two, and the reply's `outcome` says whic
 - `UPDATE_MADE_AGAIN`: any other mode. The monitor left Windows and came back with the
   new mode and the same id, serial and connector index, so Windows may have moved its
   windows, and it may come back off the desktop. Windows gave it the same target on a
-  real PC and on the CI runner; that is Windows' choice, not a promise: the program places it
-  again through CCD with the reply's `adapter_luid` and `target_id`. Its listed sizes are now at the new refresh
-  rate.
+  real PC and on the CI runner; that is Windows' choice, not a promise: the program
+  places it again through CCD with the reply's `adapter_luid` and `target_id`. Its
+  listed sizes are now at the new refresh rate.
+- `UPDATE_OLD_MODE_RESTORED`: as `UPDATE_MADE_AGAIN`, but Windows refused the new mode,
+  so the monitor came back with its old mode. The mode did not change; the monitor left
+  Windows and came back all the same, so the program places it again with the reply's
+  ids. The call succeeds, so that the reply arrives: a buffered call that fails returns
+  no output.
 
 The id and serial always stay; the place and the windows stay only when the reply says
 `UPDATE_IN_PLACE`. The call returns when Windows has the new mode; new textures follow
-as a `Textures` event once Windows uses it.
+as a `Textures` event once Windows uses it. A program reads an outcome it does not know
+as `UPDATE_MADE_AGAIN` (section 4).
 
-When the change fails, the call fails and the driver keeps the old mode: in place, it
-was never changed; made again, the driver makes the monitor again with its old mode.
-If that fails too, the monitor is gone: the call fails, the id is dead, and a `Gone`
-event with `GONE_FAILED` says so (once events come, #4).
+The call fails in two cases. An in-place change that Windows refuses changes nothing.
+When neither the new mode nor the old one can be made again, the monitor is gone: the
+call fails, the id is dead, and a `Gone` event with `GONE_FAILED` says so (once events
+come, #4).
 
 ### REMOVE
 
@@ -689,10 +696,11 @@ which it could already capture. An administrator can do anything on the PC.
 
 - 1.0 (not released yet): the first version. Amended before release: only a handle
   opened for writing, whose caller the driver can read, gets state, and one user gets at
-  most 8 (`MAX_HANDLES_PER_USER`); an unknown `UpdateModeReply::outcome` reads as
-  `UPDATE_MADE_AGAIN`;
-  `UPDATE_MODE` answers `UpdateModeReply`, which says whether the mode changed in place
-  or the monitor was made again, and the monitor keeps its place only in place.
+  most 8 (`MAX_HANDLES_PER_USER`); `UPDATE_MODE` answers `UpdateModeReply`, whose
+  outcome says whether the mode changed in place, the monitor was made again with the
+  new mode, or it was made again with its old mode after Windows refused the new one
+  (`UPDATE_OLD_MODE_RESTORED`, a success); the monitor keeps its place only in place;
+  an unknown outcome reads as `UPDATE_MADE_AGAIN`.
 
 This build of the driver (#3) answers `WAIT_EVENT` and `CURSOR_SHAPE` with
 `STATUS_NOT_IMPLEMENTED` until #4 adds them. That is a fact of this build, not part of

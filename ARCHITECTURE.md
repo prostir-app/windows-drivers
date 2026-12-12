@@ -137,9 +137,10 @@ never panics (section 9).
    `UPDATE_IN_PLACE`. Any other mode departs the monitor and makes it again with the new
    EDID and the same id, serial, `ConnectorIndex` and container id: Windows gave it the
    same target id on a real PC and the runner (its choice, not promised), may move its
-   windows, and the reply says `UPDATE_MADE_AGAIN`. If
-   Windows refuses the new mode, the old one is made again and the call fails; if that
-   fails too, the monitor is gone (`Gone` with `GONE_FAILED`, #4).
+   windows, and the reply says `UPDATE_MADE_AGAIN`. If Windows refuses the new mode,
+   the old one is made again and the call succeeds with `UPDATE_OLD_MODE_RESTORED`, so
+   that the program learns to place it again; if that fails too, the call fails and the
+   monitor is gone (`Gone` with `GONE_FAILED`, #4).
 8. **REMOVE.** `REMOVE`, handle cleanup, the session gate or a failure calls
    `IddCxMonitorDeparture`; Windows unassigns the swap chain first. The id is dead.
 

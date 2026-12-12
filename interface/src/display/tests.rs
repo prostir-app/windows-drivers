@@ -355,7 +355,10 @@ fn constants_match_interface_md() {
         [1, 2, 3, 4, 5]
     );
     assert_eq!((GONE_FAILED, GONE_SESSION), (1, 2));
-    assert_eq!((UPDATE_IN_PLACE, UPDATE_MADE_AGAIN), (1, 2));
+    assert_eq!(
+        (UPDATE_IN_PLACE, UPDATE_MADE_AGAIN, UPDATE_OLD_MODE_RESTORED),
+        (1, 2, 3)
+    );
     assert_eq!((CURSOR_ALPHA, CURSOR_MASKED_COLOR), (1, 2));
     assert_eq!(
         (WAIT_EVENT_MAX_PENDING, MAX_HANDLES, MAX_HANDLES_PER_USER),

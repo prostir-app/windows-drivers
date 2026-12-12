@@ -37,7 +37,8 @@ pub use prostir_display_edid::{Mode, Timing};
 use prostir_driver_interface::display::{
     ADD_HDR10, AddReply, AddRequest, FEATURE_HDR10, INTERFACE_MAJOR, INTERFACE_MINOR, MAX_HANDLES,
     MAX_HANDLES_PER_USER, MonitorName, RemoveRequest, SetRenderAdapterRequest, UPDATE_IN_PLACE,
-    UPDATE_MADE_AGAIN, UpdateModeReply, UpdateModeRequest, VersionRequest,
+    UPDATE_MADE_AGAIN, UPDATE_OLD_MODE_RESTORED, UpdateModeReply, UpdateModeRequest,
+    VersionRequest,
 };
 use prostir_driver_interface::{Guid, Luid, Message, Status};
 
@@ -566,7 +567,9 @@ impl<I: Idd> Driver<I> {
     /// # Errors
     ///
     /// The statuses of INTERFACE.md, section 5, "UPDATE_MODE". When the new mode cannot
-    /// be made, the old one is made again; when that fails too, the monitor is gone.
+    /// be made, the old one is made again and the reply says
+    /// [`UPDATE_OLD_MODE_RESTORED`]; when that fails too, the monitor is gone and the call
+    /// fails.
     pub fn update_mode(
         &self,
         handle: HandleId,
@@ -648,23 +651,19 @@ impl<I: Idd> Driver<I> {
         // TODO(#4): no `Gone` or `Arrived` event for this: the id and target stay.
         self.idd.depart(monitor);
         *slot = None;
-        let made = self.create(adapter, &Again { mode, ..again });
-        let result = match made {
-            Ok(arrival) => Ok((arrival, mode)),
-            // The old mode again, so that a refused mode leaves the monitor as it was.
-            Err(status) => match self.create(adapter, &again) {
-                Ok(arrival) => Err((Some((arrival, again.mode)), status)),
-                Err(_) => Err((None, status)),
-            },
+        // The new mode, or else the old one again, so that a refused mode leaves the
+        // monitor as it was; or else nothing, and the monitor is gone.
+        let made = match self.create(adapter, &Again { mode, ..again }) {
+            Ok(arrival) => Ok((arrival, mode, UPDATE_MADE_AGAIN)),
+            Err(status) => self
+                .create(adapter, &again)
+                .map(|arrival| (arrival, again.mode, UPDATE_OLD_MODE_RESTORED))
+                .map_err(|_| status),
         };
         drop(flight);
         let mut t = lock(&self.table);
-        let (made, status) = match result {
-            Ok(made) => (Some(made), Ok(())),
-            Err((made, status)) => (made, Err(status)),
-        };
         match made {
-            Some((arrival, now)) => {
+            Ok((arrival, now, outcome)) => {
                 *slot = Some(arrival.monitor);
                 if let Some(e) = t.entry_mut(request.monitor) {
                     e.mode = now;
@@ -673,16 +672,18 @@ impl<I: Idd> Driver<I> {
                     e.luid = arrival.adapter_luid;
                     e.target = arrival.target_id;
                 }
-                status.map(|()| UpdateModeReply {
-                    outcome: UPDATE_MADE_AGAIN,
+                // A success even when the old mode came back: the program must place the
+                // monitor again, and a buffered call that fails returns no output.
+                Ok(UpdateModeReply {
+                    outcome,
                     adapter_luid: arrival.adapter_luid,
                     target_id: arrival.target_id,
                 })
             }
-            None => {
+            Err(status) => {
                 t.monitors.retain(|e| e.id != request.monitor);
                 // TODO(#4): a `Gone` event with `GONE_FAILED`.
-                status.and(Err(Status::Unsuccessful))
+                Err(status)
             }
         }
     }

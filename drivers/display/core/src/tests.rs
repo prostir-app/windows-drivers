@@ -775,9 +775,14 @@ fn a_refused_mode_leaves_the_old_one() {
         height: 1000,
         refresh_mhz: 60_000,
     });
+    // A success: the monitor left and came back, with its old mode.
     assert_eq!(
         d.update_mode(A, Some(&ME), &update),
-        Err(Status::Unsuccessful)
+        Ok(UpdateModeReply {
+            outcome: UPDATE_OLD_MODE_RESTORED,
+            adapter_luid: LUID,
+            target_id: 0x100 + id,
+        })
     );
     let c = calls(&d);
     assert_eq!(c.len(), 3, "{c:?}");

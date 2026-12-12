@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use prostir_driver_interface::display::{
     ADD_HDR10, AddReply, AddRequest, INTERFACE_GUID, INTERFACE_MAJOR, INTERFACE_MINOR, IOCTL_ADD,
     IOCTL_REMOVE, IOCTL_UPDATE_MODE, IOCTL_VERSION, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
-    RemoveRequest, UPDATE_IN_PLACE, UPDATE_MADE_AGAIN, UpdateModeReply, UpdateModeRequest,
-    VersionReply, VersionRequest,
+    RemoveRequest, UPDATE_IN_PLACE, UPDATE_MADE_AGAIN, UPDATE_OLD_MODE_RESTORED, UpdateModeReply,
+    UpdateModeRequest, VersionReply, VersionRequest,
 };
 use prostir_driver_interface::{Luid, Message, Status};
 
@@ -570,6 +570,7 @@ fn said(outcome: u32) -> &'static str {
     match outcome {
         UPDATE_IN_PLACE => "in place",
         UPDATE_MADE_AGAIN => "made again",
+        UPDATE_OLD_MODE_RESTORED => "old mode restored",
         _ => "something else",
     }
 }

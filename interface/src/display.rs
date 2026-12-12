@@ -368,13 +368,18 @@ impl Message for AddReply {
 /// place and its windows.
 pub const UPDATE_IN_PLACE: u32 = 1;
 /// [`UpdateModeReply::outcome`]: the monitor left Windows and came back with the new mode,
-/// the same id, serial and target; Windows may have moved its windows.
+/// the same id and serial; Windows may have moved its windows.
 pub const UPDATE_MADE_AGAIN: u32 = 2;
+/// [`UpdateModeReply::outcome`]: Windows refused the new mode, so the monitor came back
+/// with its old mode: the mode did not change, but the monitor left Windows and came
+/// back, as with [`UPDATE_MADE_AGAIN`].
+pub const UPDATE_OLD_MODE_RESTORED: u32 = 3;
 
 /// How [`IOCTL_UPDATE_MODE`] changed the mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UpdateModeReply {
-    /// [`UPDATE_IN_PLACE`] or [`UPDATE_MADE_AGAIN`].
+    /// [`UPDATE_IN_PLACE`], [`UPDATE_MADE_AGAIN`] or [`UPDATE_OLD_MODE_RESTORED`]; a
+    /// program reads one it does not know as [`UPDATE_MADE_AGAIN`].
     pub outcome: u32,
     /// As in [`AddReply`]: the display adapter's LUID now.
     pub adapter_luid: Luid,
