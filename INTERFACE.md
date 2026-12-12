@@ -667,10 +667,10 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   field against its range, and the name byte by byte. Nothing is allocated from a size
   the program sent.
 - **Denial of service.** Only a handle opened for writing, whose caller the driver can
-  read, gets state, made at its first
-  `VersionRequest`: at most 64 such handles in all, and 8 of one user (the user read
-  from the token, as above). Windows itself refuses every call but `VERSION` on a handle
-  without write access, by the access bits of the codes. So a low integrity process
+  read, gets state, made at its first `VersionRequest`: at most 64 such handles in all,
+  and 8 of one user (the user read from the token, as above). Windows itself refuses
+  every call but `VERSION` on a handle without write access, by the access bits of the
+  codes. So a low integrity process
   cannot use up the places, and one user cannot take them all from another. Eight
   leaves Prostir room for a restart that overlaps the old process, and for a test tool
   beside it. A handle's event space, of fixed size, is made only at its first
