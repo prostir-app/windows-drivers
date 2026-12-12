@@ -338,6 +338,8 @@ pub const TOKEN_PRIMARY: i32 = 1;
 pub const TOKEN_INTEGRITY_LEVEL: i32 = 25;
 pub const SE_GROUP_INTEGRITY: u32 = 0x20;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The Medium mandatory label, `S-1-16-8192`.
+pub const MEDIUM_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
 /// The Low mandatory label, `S-1-16-4096`.
 pub const LOW_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
 

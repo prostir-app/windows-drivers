@@ -198,6 +198,66 @@ pub trait Idd {
     fn session_left(&self);
 }
 
+/// What [`Driver::textures_begin`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Begin {
+    /// Make the set: its generation, and the only user its security descriptor lets in.
+    Make {
+        /// The set's generation.
+        generation: u32,
+        /// The user of the monitor's handle.
+        user: Sid,
+    },
+    /// The monitor is gone or departing: make nothing.
+    Gone,
+    /// The session gate is closed: make nothing now. Not a failure of the swap chain;
+    /// the gate may open again.
+    GateClosed,
+}
+
+/// A frame thread's ring of textures, for [`Driver::write_frame`]: the keyed mutexes
+/// and the GPU copy in the driver, a fake in the tests.
+pub trait Slots {
+    /// Acquires texture `slot` with `key` and a timeout of 0 (`AcquireSync`).
+    fn acquire(&mut self, slot: usize, key: u64) -> Acquired;
+
+    /// Copies the frame into texture `slot`, which this thread has acquired.
+    fn copy(&mut self, slot: usize);
+
+    /// Releases texture `slot` with `key` (`ReleaseSync`); `false` if that failed.
+    fn release(&mut self, slot: usize, key: u64) -> bool;
+}
+
+/// What [`Slots::acquire`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Acquired {
+    /// The texture is this thread's until it is released.
+    Taken,
+    /// Not with that key now (`WAIT_TIMEOUT`).
+    Busy,
+    /// Abandoned, or the device is lost: this set is done.
+    Lost,
+}
+
+/// What [`Driver::write_frame`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// The frame is in texture `slot`, released with key `number`.
+    Into {
+        /// The texture.
+        slot: usize,
+        /// The frame number, also its key.
+        number: u64,
+    },
+    /// No texture was free: the frame is dropped.
+    Dropped,
+    /// The set is lost: the frame thread stops.
+    Lost,
+    /// The session gate is closed: the caller drops the set, which may still hold an
+    /// acquired texture, and writes no more frames into it.
+    GateClosed,
+}
+
 /// The queue of a handle's waiting `WAIT_EVENT` calls: WDF's manual queue in the
 /// driver, a fake in the tests. [`Driver::deliver`] completes the calls.
 pub trait Waiting {
@@ -1214,27 +1274,77 @@ impl<I: Idd> Driver<I> {
 
     /// A frame thread is about to make a new set of textures for monitor `id`: the
     /// generation they get, and the user of the monitor's handle, the only one their
-    /// security descriptor lets in. `None` if the monitor is gone.
-    /// `None` also when the session gate is closed (see [`Driver::may_copy`]).
-    pub fn textures_begin(&self, id: u32) -> Option<(u32, Sid)> {
+    /// security descriptor lets in; or why it makes none now (see [`Driver::may_copy`]).
+    pub fn textures_begin(&self, id: u32) -> Begin {
         let console = self.idd.console_session();
         let mut t = lock(&self.table);
         let owner = match t.gate_for(id, console) {
             Posting::Open(owner) => owner,
-            Posting::Gone => return None,
+            Posting::Gone => return Begin::Gone,
             Posting::Left => {
                 drop(t);
                 self.idd.session_left();
-                return None;
+                return Begin::GateClosed;
             }
         };
-        let user = t.handles.get(&owner)?.caller?.user;
-        let e = t.entry_mut(id)?;
+        let Some(user) = t.handles.get(&owner).and_then(|h| h.caller).map(|c| c.user) else {
+            return Begin::Gone;
+        };
+        let Some(e) = t.entry_mut(id) else {
+            return Begin::Gone;
+        };
         e.textures = match e.textures.wrapping_add(1) {
             0 => 1,
             g => g,
         };
-        Some((e.textures, user))
+        Begin::Make {
+            generation: e.textures,
+            user,
+        }
+    }
+
+    /// Writes a frame of monitor `id` into its ring of textures: takes a texture by the
+    /// key rules ([`Ring::tries`]), copies the frame into it and releases it with the
+    /// next frame number, which `number` holds. The session gate is checked before a
+    /// texture is taken and again before it is released, so that a frame copied while
+    /// the console changed is never given a key a program could acquire it with: the
+    /// texture stays acquired, and the caller drops the set.
+    pub fn write_frame(
+        &self,
+        id: u32,
+        ring: &mut Ring,
+        number: &mut u64,
+        slots: &mut impl Slots,
+    ) -> Written {
+        if !self.may_copy(id) {
+            return Written::GateClosed;
+        }
+        let mut taken = None;
+        for t in ring.tries() {
+            match slots.acquire(t.slot, t.key) {
+                Acquired::Taken => {
+                    taken = Some(t.slot);
+                    break;
+                }
+                Acquired::Busy => {}
+                Acquired::Lost => return Written::Lost,
+            }
+        }
+        // The program holds all three: the frame is dropped, the newest wins.
+        let Some(slot) = taken else {
+            return Written::Dropped;
+        };
+        slots.copy(slot);
+        if !self.may_copy(id) {
+            return Written::GateClosed;
+        }
+        let next = number.saturating_add(1);
+        if !slots.release(slot, next) {
+            return Written::Lost;
+        }
+        *number = next;
+        ring.wrote(slot, next);
+        Written::Into { slot, number: next }
     }
 
     /// Posts an event of monitor `id` to its handle, if the session gate lets it

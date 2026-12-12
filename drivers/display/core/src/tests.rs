@@ -1488,7 +1488,13 @@ fn wait_event_waits_and_counts() {
 fn textures_then_frames() {
     let d = driver();
     let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
-    assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+    assert_eq!(
+        d.textures_begin(id),
+        Begin::Make {
+            generation: 1,
+            user: ME.user
+        }
+    );
     // A call waits; the event wakes it.
     assert_eq!(d.wait_event(A), Ok(None));
     d.post_textures(id, textures(1));
@@ -1511,12 +1517,18 @@ fn textures_then_frames() {
         }))
     );
     // A frame of an older set is dropped.
-    assert_eq!(d.textures_begin(id), Some((2, ME.user)));
+    assert_eq!(
+        d.textures_begin(id),
+        Begin::Make {
+            generation: 2,
+            user: ME.user
+        }
+    );
     d.post_frame(id, frame(1, 2));
     d.post_textures(id, textures(1));
     assert!(drain(&d, A).is_empty());
     // A gone monitor gets no generation.
-    assert_eq!(d.textures_begin(999), None);
+    assert_eq!(d.textures_begin(999), Begin::Gone);
 }
 
 #[test]
@@ -1566,7 +1578,13 @@ fn events_of_a_monitor_wait_for_its_add() {
     let d = driver();
     // Windows gives the monitor a swap chain while ADD makes it.
     *lock(&d.between_add) = Some(|d, id| {
-        assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+        assert_eq!(
+            d.textures_begin(id),
+            Begin::Make {
+                generation: 1,
+                user: ME.user
+            }
+        );
         d.post_textures(id, textures(1));
     });
     assert_eq!(d.wait_event(A), Ok(None));
@@ -1925,12 +1943,18 @@ fn no_frame_is_written_after_the_session_gate_closes() {
     let d = driver();
     let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
     assert!(d.may_copy(id));
-    assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+    assert_eq!(
+        d.textures_begin(id),
+        Begin::Make {
+            generation: 1,
+            user: ME.user
+        }
+    );
     // Another session is on the console: the frame thread writes no frame and makes
     // no textures, even before the sweep removes the monitor.
     *d.idd().console.lock().unwrap() = Some(2);
     assert!(!d.may_copy(id));
-    assert_eq!(d.textures_begin(id), None);
+    assert_eq!(d.textures_begin(id), Begin::GateClosed);
     assert_eq!(*d.idd().left.lock().unwrap(), 2);
     // No console session at all: the same.
     *d.idd().console.lock().unwrap() = None;
@@ -2048,4 +2072,136 @@ fn a_call_the_queue_does_not_take_back_is_cancelled() {
         assert_eq!(d.wait_event(A), Ok(None));
     }
     assert_eq!(d.wait_event(A), Err(Status::QuotaExceeded));
+}
+
+/// Fake textures for `write_frame`, keyed mutexes that hold their last key; `busy`
+/// ones the program holds. `during_copy` runs while a frame is copied.
+#[derive(Default)]
+struct FakeSlots<'a> {
+    keys: [u64; TEXTURE_RING],
+    busy: [bool; TEXTURE_RING],
+    lost: bool,
+    refuse_release: bool,
+    acquired: Vec<(usize, u64)>,
+    copied: Vec<usize>,
+    released: Vec<(usize, u64)>,
+    during_copy: Option<Box<dyn FnMut() + 'a>>,
+}
+
+impl Slots for FakeSlots<'_> {
+    fn acquire(&mut self, slot: usize, key: u64) -> Acquired {
+        self.acquired.push((slot, key));
+        if self.lost {
+            Acquired::Lost
+        } else if self.busy[slot] || self.keys[slot] != key {
+            Acquired::Busy
+        } else {
+            Acquired::Taken
+        }
+    }
+
+    fn copy(&mut self, slot: usize) {
+        self.copied.push(slot);
+        if let Some(f) = self.during_copy.as_mut() {
+            f();
+        }
+    }
+
+    fn release(&mut self, slot: usize, key: u64) -> bool {
+        self.released.push((slot, key));
+        if self.refuse_release {
+            return false;
+        }
+        self.keys[slot] = key;
+        true
+    }
+}
+
+#[test]
+fn frames_go_round_the_ring_with_counting_keys() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let (mut ring, mut number) = (Ring::default(), 0);
+    let mut slots = FakeSlots::default();
+    let written: Vec<_> = (0..3)
+        .map(|_| d.write_frame(id, &mut ring, &mut number, &mut slots))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            Written::Into { slot: 0, number: 1 },
+            Written::Into { slot: 1, number: 2 },
+            Written::Into { slot: 2, number: 3 },
+        ]
+    );
+    assert_eq!(slots.released, [(0, 1), (1, 2), (2, 3)]);
+    // The program holds every texture: the frame is dropped, nothing is copied.
+    slots.busy = [true; TEXTURE_RING];
+    assert_eq!(
+        d.write_frame(id, &mut ring, &mut number, &mut slots),
+        Written::Dropped
+    );
+    assert_eq!(slots.copied.len(), 3);
+    assert_eq!(number, 3);
+    // A lost device, and a release that fails, end the set.
+    slots.busy = [false; TEXTURE_RING];
+    slots.refuse_release = true;
+    assert_eq!(
+        d.write_frame(id, &mut ring, &mut number, &mut slots),
+        Written::Lost
+    );
+    slots.lost = true;
+    assert_eq!(
+        d.write_frame(id, &mut ring, &mut number, &mut slots),
+        Written::Lost
+    );
+}
+
+#[test]
+fn a_frame_copied_while_the_gate_closes_is_never_released() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let (mut ring, mut number) = (Ring::default(), 0);
+    let mut slots = FakeSlots {
+        during_copy: Some(Box::new(|| *d.idd().console.lock().unwrap() = Some(2))),
+        ..FakeSlots::default()
+    };
+    assert_eq!(
+        d.write_frame(id, &mut ring, &mut number, &mut slots),
+        Written::GateClosed
+    );
+    // Copied, but not released: no key a program could acquire it with.
+    assert_eq!(slots.copied, [0]);
+    assert!(slots.released.is_empty());
+    assert_eq!(number, 0);
+    assert_eq!(ring.tries()[0], Try { slot: 0, key: 0 });
+    assert_eq!(ring.tries().len(), TEXTURE_RING);
+    // With the gate closed, no texture is even taken.
+    slots.during_copy = None;
+    slots.acquired.clear();
+    assert_eq!(
+        d.write_frame(id, &mut ring, &mut number, &mut slots),
+        Written::GateClosed
+    );
+    assert!(slots.acquired.is_empty());
+}
+
+#[test]
+fn a_closed_gate_is_not_a_failure_to_make_textures() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    // A moment with no console session: no textures now, but the monitor is live.
+    *d.idd().console.lock().unwrap() = None;
+    assert_eq!(d.textures_begin(id), Begin::GateClosed);
+    *d.idd().console.lock().unwrap() = Some(1);
+    assert_eq!(
+        d.textures_begin(id),
+        Begin::Make {
+            generation: 1,
+            user: ME.user
+        }
+    );
+    // A departing monitor is another answer.
+    d.remove(A, &RemoveRequest { monitor: id }).unwrap();
+    assert_eq!(d.textures_begin(id), Begin::Gone);
 }
