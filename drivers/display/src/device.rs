@@ -309,8 +309,11 @@ impl Idd for Windows {
         // SAFETY: the monitor was made above and has its context.
         let status = unsafe { call_iddcx!(IddCxMonitorArrival, monitor, &mut arrived) };
         if !NT_SUCCESS(status) {
-            // SAFETY: the monitor did not arrive; deleting it frees its context.
-            unsafe { call_unsafe_wdf_function_binding!(WdfObjectDelete, monitor.cast()) };
+            // IddCx keeps a monitor whose arrival failed in its list: deleting it here
+            // left a dangling entry that later crashed the driver host, and its
+            // connector index unusable. A departure removes it (seen on a real PC, #3).
+            // SAFETY: the monitor was made above and has not departed.
+            let _ = unsafe { call_iddcx!(IddCxMonitorDeparture, monitor) };
             return Err(Status::Unsuccessful);
         }
         Ok(Arrival {
