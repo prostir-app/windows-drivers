@@ -16,7 +16,7 @@ on:
   # write, also for pull requests from forks. That is safe only because nothing from the
   # pull request is checked out or run: the bot reads its body as text, nothing more.
   pull_request_target:
-    types: [opened, edited, reopened, closed]
+    types: [opened, edited, reopened, ready_for_review, closed]
   # A different minute from prostir's and the other repositories' daily passes, so that
   # they do not write to the shared board at the same time. GitHub's cron is UTC only:
   # 09:20 in Kyiv in winter (UTC+2), 10:20 in summer. Off the full hour, when GitHub
@@ -42,7 +42,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: prostir-app/prostir/.github/workflows/claims.yml@796600fcb673218e84f28e7cba588c28ecdb2174 # dev/0.2.0 after #675
+    uses: prostir-app/prostir/.github/workflows/claims.yml@f27c0c0cf73a3749c5a8d737c1320a9994f59334 # dev/0.2.0 after #754
     with:
       # False on a scheduled run, which therefore changes things.
       dry_run: ${{ inputs.dry_run == true }}
