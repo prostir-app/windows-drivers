@@ -53,7 +53,7 @@ the drivers share with the program.
 |---|---|---|---|
 | `prostir-driver-interface` | `interface/` | The control interface: GUIDs, IOCTL codes, structures, constants, encoding and decoding by the append rule. `no_std`, no `unsafe`; the program compiles it too. | Know about IddCx, WDF, threads or the program. |
 | `prostir-display-edid` | `drivers/display/edid/` | The EDID of one monitor from its serial, name and mode. `no_std`, no `unsafe`. | Allocate, or know about IddCx. |
-| `prostir-display-core` (to come, #3) | `drivers/display/core/` | The driver's rules without Windows: the monitor table, handle ownership, request validation, the session gate, the event space and its merging, the choice of texture and key, `ConnectorIndex`. Everything Windows does reaches it through a trait (`Idd`), which tests fake. | Call Windows, or be `unsafe`. |
+| `prostir-display-core` | `drivers/display/core/` | The driver's rules without Windows: the monitor table, handle ownership, request validation, the session gate, the event space and its merging, the choice of texture and key, `ConnectorIndex`. Everything Windows does reaches it through a trait (`Idd`), which tests fake. | Call Windows, or be `unsafe`. |
 | `prostir-display` | `drivers/display/` | The `cdylib`: `DriverEntry`, the WDF device, the IddCx bindings (`build.rs`, `src/iddcx.rs`), the callbacks (`src/callbacks.rs`), the IOCTL dispatch (`src/ioctl.rs`), the frame threads and D3D11. It implements `Idd` over IddCx. | Hold rules that could live in `core`. |
 
 ### Who owns which state
@@ -67,12 +67,15 @@ the drivers share with the program.
 | A handle's undelivered events | `core::Events`, one per handle | Frame threads and the table write; `WAIT_EVENT` and cleanup read |
 | A monitor's swap chain, D3D11 device, texture ring, generation, frame numbers, keys | That monitor's frame thread, alone | The frame thread; others only signal its stop event |
 | The current cursor shape of a monitor | `Mutex<CursorShape>` per monitor | Its frame thread writes; `CURSOR_SHAPE` reads |
-| A monitor's mode, for IddCx's mode callbacks | The `IDDCX_MONITOR`'s WDF context, behind a lock of its own (one per monitor, a leaf lock held only to copy the mode) | Written before arrival and by `UPDATE_MODE` before it calls IddCx; read by `QueryTargetModes` |
+| A monitor's mode, for IddCx's mode callbacks | The `IDDCX_MONITOR`'s WDF context | Written once, before arrival (a new mode is a new `IDDCX_MONITOR`, section 4); read by `QueryTargetModes` |
 
 One `Mutex` guards the table. Each handle's events have their own `Mutex`, taken after
 the table's and never the other way. No lock is held while calling IddCx, WDF or D3D11,
 or while completing a request: the code takes what it needs under the lock, lets go,
-then calls out. This matters because IddCx may call back into the driver from inside a
+then calls out. The one exception is each monitor's own lock in `core`, which holds its
+`IDDCX_MONITOR`: it is taken before the table's and held across that monitor's
+`IddCxMonitorCreate`, `IddCxMonitorArrival` and `IddCxMonitorDeparture`, so that two
+calls on one monitor never overlap. No callback takes it. This matters because IddCx may call back into the driver from inside a
 call (To check on a real PC: O4).
 
 ## 3. Threads and callbacks
@@ -94,7 +97,7 @@ convention (`__stdcall` exists only on 32-bit x86). `DriverEntry`, exported by n
 | `EvtIddCxDeviceIoControl` | IddCx's queue | Validates and runs a call, or parks a `WAIT_EVENT`. | No: it completes or parks the request and returns. Whether IddCx calls it in parallel is To check (O4). |
 | `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given: the detailed timing, or for a mode the detailed timing cannot hold the DisplayID block. | No; it needs no lock. |
 | `EvtIddCxMonitorGetDefaultDescriptionModes` | IddCx | None: every monitor has an EDID. | No. |
-| `EvtIddCxMonitorQueryTargetModes` | IddCx | The monitor's one mode, copied from its WDF context. | Only on the monitor's own mode lock, held for the copy. |
+| `EvtIddCxMonitorQueryTargetModes` | IddCx | The monitor's one mode, from its WDF context. | No. |
 | `EvtIddCxAdapterCommitModes` | IddCx | Accepts. | No. |
 | `EvtIddCxMonitorAssignSwapChain` | IddCx | Starts the monitor's frame thread. | No. |
 | `EvtIddCxMonitorUnassignSwapChain` | IddCx | Signals the frame thread to stop and joins it. | Only for the join, which is bounded: the frame thread waits at most 100 ms at a time. |
@@ -122,10 +125,12 @@ never panics (section 9).
    change or reset, sleep, or when the program takes the monitor off the desktop. The
    textures stay until the next set replaces them. A new swap chain brings a new
    generation.
-7. **Mode change.** `UPDATE_MODE` writes the new mode into the WDF context and calls
-   `IddCxMonitorUpdateModes`; the monitor, its id and its place stay. Whether Windows
-   takes a mode outside the EDID's list this way is To check (O5); if not, the driver
-   removes and adds the monitor with the same serial and `ConnectorIndex`.
+7. **Mode change.** `IddCxMonitorUpdateModes` changes only the target's modes, and
+   Windows does not use one outside the EDID's (O5). So `UPDATE_MODE` departs the
+   monitor and makes it again with the new EDID and the same id, serial,
+   `ConnectorIndex` and container id: the target id stays, and on a real PC Windows put
+   it back in its place at the new mode by itself. If Windows refuses the new mode, the
+   old one is made again and the call fails; if that fails too, the monitor is gone.
 8. **REMOVE.** `REMOVE`, handle cleanup, the session gate or a failure calls
    `IddCxMonitorDeparture`; Windows unassigns the swap chain first. The id is dead.
 
@@ -345,6 +350,8 @@ depends on it is merged.
 1. Whether IddCx loads on a CI runner without a real GPU (prostir-app/prostir#158).
 2. Whether IddCx passes the driver's own file object callbacks (`EvtFileCleanup`) and
    the request's file object in `EvtIddCxDeviceIoControl` (prostir-app/prostir#470).
+   Seen on a real PC (#3): yes to both. Each handle owns its monitors, and closing a
+   handle, or ending its process, removes them.
 3. The cleanup fallback: a `WAIT_EVENT` forwarded from IddCx's queue into the driver's
    manual queue stays pending, is cancelled when its handle closes or its process ends,
    and is not cancelled when the thread that sent it ends on a handle bound to a
@@ -352,7 +359,10 @@ depends on it is merged.
 4. Whether IddCx calls `EvtIddCxDeviceIoControl` in parallel, and whether it calls the
    mode callbacks from inside `IddCxMonitorArrival` on the same thread.
 5. Whether Windows takes a mode outside the EDID's list through
-   `IddCxMonitorUpdateModes` (prostir-app/prostir#470).
+   `IddCxMonitorUpdateModes` (prostir-app/prostir#470). Seen on a real PC (#3): no. The
+   call succeeds, Windows takes the monitor off the desktop, and `SetDisplayConfig`
+   with `SDC_TOPOLOGY_EXTEND` then fails with `ERROR_BAD_CONFIGURATION`. The driver
+   makes the monitor again instead (section 4).
 6. UMDF's rule for restarting a crashed driver host (prostir-app/prostir#470).
 7. Sleep, hibernation and Modern Standby: whether the adapter restarts and the monitors
    must be made again (prostir-app/prostir#470).
@@ -367,7 +377,8 @@ depends on it is merged.
     AppContainer and a restricted token are refused.
 11. Whether `WdfRequestImpersonate` at `SecurityIdentification`, with
     `UmdfImpersonationLevel = Identification`, gives the caller's `TokenUser` and
-    `TokenSessionId` on every call.
+    `TokenSessionId` on every call. Seen on a real PC (#3): yes, for a desktop user's
+    process; the session gate lets its `ADD` and `UPDATE_MODE` through.
 12. The session gate: whether `WTSGetActiveConsoleSessionId()` changes before the next
     user's desktop reaches the monitors on a switch.
 13. A GPU reset: the order in which the swap chain fails and Windows assigns a new one.
@@ -382,4 +393,5 @@ depends on it is merged.
 18. Whether Windows offers the common modes whose vertical front porch is over 63
     lines, such as 1440p at 120 and 144 Hz and 1080p at 165 Hz: their EDID describes
     them only in DisplayID, and the base block's detailed timing is 1080p at 60 Hz
-    (#3).
+    (#3). Seen on a real PC (#3): 2560x1440 at 144 Hz is on the desktop at 143.998 Hz;
+    the other modes are not checked yet.

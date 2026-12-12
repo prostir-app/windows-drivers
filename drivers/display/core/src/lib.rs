@@ -509,6 +509,7 @@ impl<I: Idd> Driver<I> {
         // use one outside the EDID's (O5, seen on a real PC): the monitor leaves and comes
         // back with a new EDID and the same id, serial, connector index and container id,
         // so its target id stays.
+        // TODO(#4): no `Gone` or `Arrived` event for this: the id and target stay.
         self.idd.depart(monitor);
         *slot = None;
         let made = self.create(adapter, &Again { mode, ..again });

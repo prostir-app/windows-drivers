@@ -19,7 +19,8 @@ bindgen. Licence GPL-3.0-or-later.
 | `interface/` | `prostir-driver-interface`: the control interface the program shares. [INTERFACE.md](INTERFACE.md) describes it. |
 | `drivers/display/` | `prostir-display`: the driver (`prostir_display.dll`). |
 | `drivers/display/edid/` | `prostir-display-edid`: the EDID of a monitor. |
-| `drivers/display/core/` | `prostir-display-core` (to come): the driver's rules without Windows. |
+| `drivers/display/core/` | `prostir-display-core`: the driver's rules without Windows. |
+| `tools/display-test/` | `prostir-display-test`: the manual hardware test of the driver (README.md). |
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) before writing code: who owns which state, the
 threads, the failures and the open checks.
@@ -53,8 +54,8 @@ green" only after every job has passed.
    model's output. MIT or Apache code only with attribution and its licence notice, and
    ask first.
 3. **Every `unsafe` block has a `// SAFETY:` comment** saying why it is sound, one unsafe
-   operation per block. `unsafe` only in `prostir-display`; `interface`, `edid` and
-   `core` forbid it.
+   operation per block. `unsafe` only in `prostir-display`, and in `prostir-display-test`
+   for its Windows calls; `interface`, `edid` and `core` forbid it.
 4. **No panic crosses FFI.** Code reachable from `DriverEntry`, a WDF or IddCx callback
    or a frame thread does not panic: no `unwrap`, `expect`, `panic!`, unchecked indexing
    or overflowing arithmetic. Return an `NTSTATUS` or `HRESULT`. Callbacks are
