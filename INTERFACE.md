@@ -400,8 +400,9 @@ Input: `UpdateModeRequest`. Output: `UpdateModeReply`, at least 20 bytes.
 
 The same mode rules as `ADD` apply, with the same statuses, and a call refused for them
 changes nothing. A monitor the handle does not own gets `STATUS_NOT_FOUND`; a call while
-the adapter is not started gets `STATUS_DEVICE_NOT_READY`; the session gate (section 11)
-applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_PLACE`.
+the adapter is not started, or during which it stops (sleep), gets
+`STATUS_DEVICE_NOT_READY`, and the monitor comes back with its old mode when the adapter
+starts (an `Arrived` event, #4); the session gate (section 11) applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_PLACE`.
 
 A monitor lists to Windows, when it is made, its own mode and a fixed set of other sizes
 at the same refresh rate (ARCHITECTURE.md, section 4, has the list). Windows takes that

@@ -135,9 +135,9 @@ never panics (section 9).
    to a listed size at the same refresh rate calls `IddCxMonitorUpdateModes` with that
    size's listed timing: the mode changes in place, and the reply says
    `UPDATE_IN_PLACE`. Any other mode departs the monitor and makes it again with the new
-   EDID and the same id, serial, `ConnectorIndex` and container id: Windows gave it the
-   same target id on a real PC and the runner (its choice, not promised), may move its
-   windows, and the reply says `UPDATE_MADE_AGAIN`. If Windows refuses the new mode,
+   EDID and the same id, serial, `ConnectorIndex` and container id, and the reply says
+   `UPDATE_MADE_AGAIN`. Windows may move its windows. It gave the monitor the same target
+   id on a real PC and on the runner, but that is its choice, not a promise. If Windows refuses the new mode,
    the old one is made again and the call succeeds with `UPDATE_OLD_MODE_RESTORED`, so
    that the program learns to place it again; if that fails too, the call fails and the
    monitor is gone (`Gone` with `GONE_FAILED`, #4).
@@ -439,7 +439,13 @@ depends on it is merged.
     `EvtDeviceD0Exit`'s wait ends. Not seen yet: a device restart with a handle open is
     vetoed (Windows asks for a reboot), so only sleep reaches `D0Exit` with monitors.
     Until then the wait is bounded (`core::STOP_WAIT`, 10 s), and when it runs out the
-    driver writes a debug message (`OutputDebugString`) and lets the device go.
+    driver writes a debug message (`OutputDebugString`) and lets the device go. A call
+    that returns after that checks the adapter's generation before calling IddCx again
+    (an `UPDATE_MODE` whose new mode failed does not make the old one on the destroyed
+    adapter) and answers `STATUS_DEVICE_NOT_READY`. A call still stuck holds its
+    monitor's lock, so when the adapter starts it skips that monitor, and the call makes
+    it again when it ends. The count of calls in flight is one for the whole driver: while
+    a call stays stuck, every later D0Exit waits the full 10 s.
 20. Whether `EvtDeviceFileCreate`'s request gives the desired access under UMDF. Seen on
     a real PC (#3): yes; a handle opened with `GENERIC_READ` only gets no state, and
     Windows refuses its `ADD` with `ERROR_ACCESS_DENIED`.

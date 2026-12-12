@@ -1280,8 +1280,88 @@ fn the_adapter_stops_during_a_made_again_update_mode() {
     );
     go.send(()).unwrap();
     assert!(stopper.join().unwrap());
-    let _ = updater.join().unwrap();
+    // Made on the adapter that stopped: no ids to give.
+    assert_eq!(updater.join().unwrap(), Err(Status::DeviceNotReady));
     assert_eq!(in_flight(&d), 0);
+    // The monitor comes back with its old mode when the adapter starts.
+    calls(&d);
+    d.adapter_started(2);
+    assert_eq!(
+        calls(&d),
+        [Call::Create {
+            adapter: 2,
+            id: 1,
+            serial: 1,
+            connector: 1,
+            mode: Mode {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000
+            },
+        }]
+    );
+}
+
+#[test]
+fn a_call_stuck_past_d0exit_does_not_block_the_next_start() {
+    let mut d = driver();
+    d.stop_wait = std::time::Duration::from_millis(100);
+    let d = Arc::new(d);
+    // The new mode will be refused, after the pause.
+    *d.idd().refuse_mode.lock().unwrap() = Some(Mode {
+        width: 2000,
+        height: 1000,
+        refresh_mhz: 60_000,
+    });
+    let (id, updater, go) = paused_update(&d);
+    // D0Exit stops waiting for the stuck call.
+    assert!(!within_5_s({
+        let d = Arc::clone(&d);
+        move || d.adapter_stopped()
+    }));
+    // The adapter starts while the call still holds the monitor: the start does not
+    // wait for it.
+    within_5_s({
+        let d = Arc::clone(&d);
+        move || d.adapter_started(2)
+    });
+    go.send(()).unwrap();
+    // The refused mode is not followed by the old one on the destroyed adapter 1; the
+    // call made it on adapter 2 instead, with its old mode, as the start would have.
+    assert_eq!(updater.join().unwrap(), Err(Status::DeviceNotReady));
+    let c = calls(&d);
+    assert!(
+        matches!(
+            c.as_slice(),
+            [
+                Call::Depart(1001),
+                Call::Create {
+                    adapter: 1,
+                    mode: Mode { width: 2000, .. },
+                    ..
+                },
+                Call::Create {
+                    adapter: 2,
+                    mode: Mode { width: 1920, .. },
+                    ..
+                },
+            ]
+        ),
+        "{c:?}"
+    );
+    assert_eq!(in_flight(&d), 0);
+    // It is current again: a listed size changes in place on adapter 2.
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update).map(|r| r.outcome),
+        Ok(UPDATE_IN_PLACE)
+    );
+    assert!(matches!(calls(&d).as_slice(), [Call::Update(2001, _)]));
 }
 
 #[test]

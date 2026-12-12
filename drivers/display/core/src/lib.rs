@@ -31,7 +31,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 pub use prostir_display_edid::{Mode, Timing};
 use prostir_driver_interface::display::{
@@ -191,6 +191,8 @@ pub struct Driver<I: Idd> {
     table: Mutex<Table<I::Adapter, I::Monitor>>,
     /// Signalled when the last call in flight ends (`Table::in_flight`).
     idle: Condvar,
+    /// How long [`Driver::adapter_stopped`] waits: [`STOP_WAIT`], shorter in tests.
+    stop_wait: std::time::Duration,
     /// Tests only: runs between `ADD`'s two table locks, to reach that window.
     #[cfg(test)]
     between_add: Mutex<Option<BetweenAdd<I>>>,
@@ -341,6 +343,7 @@ impl<I: Idd> Driver<I> {
                 in_flight: 0,
             }),
             idle: Condvar::new(),
+            stop_wait: STOP_WAIT,
             #[cfg(test)]
             between_add: Mutex::new(None),
         }
@@ -634,38 +637,82 @@ impl<I: Idd> Driver<I> {
             }
         };
 
-        if is_listed(made_with, mode) {
+        let id = request.monitor;
+        let result = if is_listed(made_with, mode) {
             let changed = self.idd.update_mode(monitor, mode);
             drop(flight);
-            changed?;
-            if let Some(e) = lock(&self.table).entry_mut(request.monitor) {
-                e.mode = mode;
+            let mut t = lock(&self.table);
+            if t.adapter.is_none() || t.generation != generation {
+                // The adapter stopped meanwhile: the monitor is made again, with its
+                // old mode, when it starts.
+                Err(Status::DeviceNotReady)
+            } else {
+                changed.map(|()| {
+                    if let Some(e) = t.entry_mut(id) {
+                        e.mode = mode;
+                    }
+                    UpdateModeReply {
+                        outcome: UPDATE_IN_PLACE,
+                        adapter_luid: at.0,
+                        target_id: at.1,
+                    }
+                })
             }
-            return Ok(UpdateModeReply {
-                outcome: UPDATE_IN_PLACE,
-                adapter_luid: at.0,
-                target_id: at.1,
-            });
-        }
-
-        // TODO(#4): no `Gone` or `Arrived` event for this: the id and target stay.
-        self.idd.depart(monitor);
-        *slot = None;
-        // The new mode, or else the old one again, so that a refused mode leaves the
-        // monitor as it was; or else nothing, and the monitor is gone.
-        let made = match self.create(adapter, &Again { mode, ..again }) {
-            Ok(arrival) => Ok((arrival, mode, UPDATE_MADE_AGAIN)),
-            Err(status) => self
-                .create(adapter, &again)
-                .map(|arrival| (arrival, again.mode, UPDATE_OLD_MODE_RESTORED))
-                .map_err(|_| status),
+        } else {
+            self.make_with_mode(&mut slot, (adapter, flight), generation, &again, mode)
         };
+        drop(slot);
+        if result == Err(Status::DeviceNotReady) {
+            self.make_missed(id);
+        }
+        result
+    }
+
+    /// The made-again half of `UPDATE_MODE`: departs the monitor and makes it with
+    /// `mode`, or else with its old mode, on the adapter of `generation` while it runs.
+    fn make_with_mode(
+        &self,
+        slot: &mut Option<I::Monitor>,
+        (adapter, flight): (I::Adapter, InFlight<'_, I>),
+        generation: u64,
+        again: &Again,
+        mode: Mode,
+    ) -> Result<UpdateModeReply, Status> {
+        let id = again.id;
+        // TODO(#4): no `Gone` or `Arrived` event for this: the id and target stay.
+        if let Some(monitor) = slot.take() {
+            self.idd.depart(monitor);
+        }
+        let first = self.create(adapter, &Again { mode, ..*again });
         drop(flight);
+        // The new mode, or else the old one again, so that a refused mode leaves the
+        // monitor as it was; or else nothing, and the monitor is gone. The old mode is
+        // made only if the adapter still runs: the first call may have returned after
+        // D0Exit stopped waiting for it, with the adapter destroyed.
+        let made = match first {
+            Ok(arrival) => Ok((arrival, mode, UPDATE_MADE_AGAIN)),
+            Err(status) => {
+                let flight = self.begin(&mut lock(&self.table), generation);
+                match flight {
+                    Some((adapter, _flight)) => self
+                        .create(adapter, again)
+                        .map(|arrival| (arrival, again.mode, UPDATE_OLD_MODE_RESTORED))
+                        .map_err(|_| status),
+                    None => Err(Status::DeviceNotReady),
+                }
+            }
+        };
         let mut t = lock(&self.table);
+        if t.adapter.is_none() || t.generation != generation {
+            // Made, if at all, on an adapter that is gone, and Windows took it with
+            // the adapter. The entry keeps its old mode and is made again when the
+            // adapter starts.
+            return Err(Status::DeviceNotReady);
+        }
         match made {
             Ok((arrival, now, outcome)) => {
                 *slot = Some(arrival.monitor);
-                if let Some(e) = t.entry_mut(request.monitor) {
+                if let Some(e) = t.entry_mut(id) {
                     e.mode = now;
                     e.made_with = now;
                     e.made_on = generation;
@@ -681,10 +728,23 @@ impl<I: Idd> Driver<I> {
                 })
             }
             Err(status) => {
-                t.monitors.retain(|e| e.id != request.monitor);
+                t.monitors.retain(|e| e.id != id);
                 // TODO(#4): a `Gone` event with `GONE_FAILED`.
                 Err(status)
             }
+        }
+    }
+
+    /// A call that held the monitor's lock found the adapter changed: if a newer one
+    /// runs, `adapter_started` may have passed this monitor by while the lock was held,
+    /// so it is made again now (once: `make_again` skips a monitor already made on it).
+    fn make_missed(&self, id: u32) {
+        let running = {
+            let t = lock(&self.table);
+            t.adapter.map(|_| t.generation)
+        };
+        if let Some(generation) = running {
+            self.make_again(id, generation);
         }
     }
 
@@ -828,12 +888,19 @@ impl<I: Idd> Driver<I> {
         let Some(cell) = lock(&self.table).entry(id).map(|e| Arc::clone(&e.cell)) else {
             return;
         };
-        let mut slot = lock(&cell);
+        // A call still holding the monitor (stuck in Windows across a D0Exit that
+        // stopped waiting) would block the adapter's start: that monitor is left to the
+        // call, which makes it again when it ends (`make_missed`).
+        let mut slot = match cell.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
         let Some((again, adapter, flight)) = ({
             let mut t = lock(&self.table);
             let again = t
                 .entry(id)
-                .filter(|e| e.state == State::Live)
+                .filter(|e| e.state == State::Live && e.made_on != generation)
                 .map(|e| Again {
                     id,
                     serial: e.serial,
@@ -852,8 +919,9 @@ impl<I: Idd> Driver<I> {
         let made = self.create(adapter, &again);
         drop(flight);
         let mut t = lock(&self.table);
+        let fresh = t.adapter.is_some() && t.generation == generation;
         match made {
-            Ok(arrival) => {
+            Ok(arrival) if fresh => {
                 *slot = Some(arrival.monitor);
                 if let Some(e) = t.entry_mut(id) {
                     e.made_on = generation;
@@ -863,10 +931,17 @@ impl<I: Idd> Driver<I> {
                 }
                 // TODO(#4): an `Arrived` event with the new CCD ids.
             }
-            Err(_) => {
+            Err(_) if fresh => {
                 *slot = None;
                 t.monitors.retain(|e| e.id != id);
                 // TODO(#4): a `Gone` event with `GONE_FAILED`.
+            }
+            // The adapter stopped again meanwhile: the monitor waits for its next start.
+            _ => {
+                *slot = None;
+                drop(t);
+                drop(slot);
+                self.make_missed(id);
             }
         }
     }
@@ -883,7 +958,7 @@ impl<I: Idd> Driver<I> {
         t.adapter = None;
         let (_idle, waited) = self
             .idle
-            .wait_timeout_while(t, STOP_WAIT, |t| t.in_flight > 0)
+            .wait_timeout_while(t, self.stop_wait, |t| t.in_flight > 0)
             .unwrap_or_else(PoisonError::into_inner);
         !waited.timed_out()
     }
