@@ -345,17 +345,29 @@ pub struct NewShape<'a> {
 pub struct Shape {
     reply: CursorShapeReply,
     pixels: Vec<u8>,
+    /// The last id given; ids are not reused when a shape is dropped.
+    last: u32,
 }
 
 impl Shape {
-    /// The current shape's id; 0 if none yet.
+    /// The current shape's id; 0 if there is none.
     pub const fn id(&self) -> u32 {
         self.reply.id
     }
 
-    /// Keeps `new` as the current shape with the next id; `None` if it is larger than
-    /// [`CURSOR_MAX_SIDE`] or its sizes do not fit its pixels.
-    pub fn set(&mut self, new: &NewShape<'_>) -> Option<u32> {
+    /// Keeps `new` as the current shape with the next id, and returns the id. A shape
+    /// larger than [`CURSOR_MAX_SIDE`], or whose sizes do not fit its pixels, is not
+    /// kept, and the old one is dropped too, so that no stale shape is drawn: 0.
+    pub fn set(&mut self, new: &NewShape<'_>) -> u32 {
+        let id = self.keep(new).unwrap_or(0);
+        if id == 0 {
+            self.reply = CursorShapeReply::default();
+            self.pixels.clear();
+        }
+        id
+    }
+
+    fn keep(&mut self, new: &NewShape<'_>) -> Option<u32> {
         let row = new.width.checked_mul(4)?;
         let len = usize::try_from(new.pitch.checked_mul(new.height)?).ok()?;
         if new.width == 0
@@ -368,10 +380,11 @@ impl Shape {
             return None;
         }
         let pixels = new.pixels.get(..len)?;
-        let id = match self.reply.id.wrapping_add(1) {
+        let id = match self.last.wrapping_add(1) {
             0 => 1,
             id => id,
         };
+        self.last = id;
         self.pixels.clear();
         self.pixels.extend_from_slice(pixels);
         self.reply = CursorShapeReply {

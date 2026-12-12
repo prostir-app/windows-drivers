@@ -39,7 +39,8 @@ pub enum Status {
     NotFound,
     /// The serial number is in use.
     ObjectNameCollision,
-    /// Too many monitors, pending `WAIT_EVENT` or handles.
+    /// Too many monitors, pending `WAIT_EVENT` or handles; on a handle of minor 0, also
+    /// an event space full.
     QuotaExceeded,
     /// The caller is not the handle's user and session, or that session is not the
     /// console session.
@@ -50,11 +51,14 @@ pub enum Status {
     Cancelled,
     /// Windows refused the monitor.
     Unsuccessful,
+    /// `ADD` on a handle of minor 1 or newer whose event space is full of events the
+    /// program has not read: read them, then try again (interface 1.1).
+    Retry,
 }
 
 impl Status {
     /// Every status, in the order of INTERFACE.md's table.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::InvalidParameter,
         Self::BufferTooSmall,
         Self::InvalidDeviceRequest,
@@ -67,6 +71,7 @@ impl Status {
         Self::DeviceNotReady,
         Self::Cancelled,
         Self::Unsuccessful,
+        Self::Retry,
     ];
 
     /// The `NTSTATUS` the driver completes the call with (`STATUS_*` of `ntstatus.h`).
@@ -89,6 +94,7 @@ impl Status {
             Self::DeviceNotReady => 0xC000_00A3,
             Self::Cancelled => 0xC000_0120,
             Self::Unsuccessful => 0xC000_0001,
+            Self::Retry => 0xC000_022D,
         }) as i32
     }
 
@@ -109,6 +115,7 @@ impl Status {
             Self::DeviceNotReady => 21,
             Self::Cancelled => 995,
             Self::Unsuccessful => 31,
+            Self::Retry => 1237,
         }
     }
 
@@ -183,7 +190,7 @@ mod tests {
     #[test]
     fn statuses_match_interface_md() {
         // INTERFACE.md, section 10: the Win32 error of each status.
-        let win32 = [87, 122, 1, 22, 50, 1168, 183, 1816, 5, 21, 995, 31];
+        let win32 = [87, 122, 1, 22, 50, 1168, 183, 1816, 5, 21, 995, 31, 1237];
         for (status, error) in Status::ALL.into_iter().zip(win32) {
             assert_eq!(status.win32_error(), error, "{status:?}");
             assert_eq!(Status::from_win32_error(error), Some(status));

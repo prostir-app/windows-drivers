@@ -36,11 +36,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 pub use prostir_display_edid::{Mode, Timing};
 use prostir_driver_interface::display::{
-    ADD_HDR10, AddReply, AddRequest, CURSOR_SHAPE_BUFFER, CursorShapeRequest, Event, FEATURE_HDR10,
-    GONE_FAILED, GONE_SESSION, INTERFACE_MAJOR, INTERFACE_MINOR, MAX_HANDLES, MAX_HANDLES_PER_USER,
-    MonitorName, RemoveRequest, SetRenderAdapterRequest, UPDATE_IN_PLACE, UPDATE_MADE_AGAIN,
-    UPDATE_OLD_MODE_RESTORED, UpdateModeReply, UpdateModeRequest, VersionRequest,
-    WAIT_EVENT_MAX_PENDING,
+    ADD_HDR10, AddReply, AddRequest, CURSOR_SHAPE_BUFFER, CURSOR_SHAPE_OUTPUT_MAX,
+    CursorShapeRequest, Event, FEATURE_HDR10, GONE_FAILED, GONE_SESSION, INTERFACE_MAJOR,
+    INTERFACE_MINOR, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName, RemoveRequest,
+    SetRenderAdapterRequest, UPDATE_IN_PLACE, UPDATE_MADE_AGAIN, UPDATE_OLD_MODE_RESTORED,
+    UpdateModeReply, UpdateModeRequest, VersionRequest, WAIT_EVENT_MAX_PENDING,
 };
 use prostir_driver_interface::{Guid, Luid, Message, Status};
 
@@ -198,6 +198,27 @@ pub trait Idd {
     fn session_left(&self);
 }
 
+/// The queue of a handle's waiting `WAIT_EVENT` calls: WDF's manual queue in the
+/// driver, a fake in the tests. [`Driver::deliver`] completes the calls.
+pub trait Waiting {
+    /// A waiting call.
+    type Call;
+
+    /// Takes one waiting call of `handle` out of the queue; `None` if it has none there.
+    fn retrieve(&self, handle: HandleId) -> Option<Self::Call>;
+
+    /// Puts a call taken by [`Waiting::retrieve`] back. On an error the call is given
+    /// back, still to be finished.
+    ///
+    /// # Errors
+    ///
+    /// The call, if the queue does not take it back.
+    fn requeue(&self, call: Self::Call) -> Result<(), Self::Call>;
+
+    /// Completes a call with `event`, or as cancelled for `None`.
+    fn finish(&self, call: Self::Call, event: Option<&Event>);
+}
+
 /// What [`Driver::take_event`] found for a pending `WAIT_EVENT`.
 #[allow(
     clippy::large_enum_variant,
@@ -269,11 +290,8 @@ struct HandleState {
     /// `WAIT_EVENT` calls waiting for an event.
     pending: u32,
     major: u16,
-    /// The handle's minor: the lower of the program's and the driver's (#4 uses it).
-    #[allow(
-        dead_code,
-        reason = "events and features follow the handle's minor (#4)"
-    )]
+    /// The handle's minor: the lower of the program's and the driver's. The driver
+    /// behaves as that minor (INTERFACE.md, section 4).
     minor: u16,
     caller: Option<Caller>,
 }
@@ -387,6 +405,38 @@ impl<A: Copy, M> Table<A, M> {
         self.handles.get(&handle).is_some_and(|h| h.pending > 0)
             && self.events.get(&handle).is_some_and(Events::any)
     }
+
+    /// Whether monitor `id` may post and write frames: the session gate (INTERFACE.md,
+    /// section 11), the handle's session still being the console's.
+    fn gate_for(&self, id: u32, console: Option<u32>) -> Posting {
+        let Some(owner) = self
+            .entry(id)
+            .filter(|e| e.state != State::Departing)
+            .map(|e| e.owner)
+        else {
+            return Posting::Gone;
+        };
+        let session = self
+            .handles
+            .get(&owner)
+            .and_then(|h| h.caller)
+            .map(|c| c.session);
+        if console.is_none() || session != console {
+            Posting::Left
+        } else {
+            Posting::Open(owner)
+        }
+    }
+}
+
+/// What [`Table::gate_for`] found for a monitor.
+enum Posting {
+    /// The gate is open; the monitor's handle.
+    Open(HandleId),
+    /// The monitor is gone or departing.
+    Gone,
+    /// The handle's session left the console.
+    Left,
 }
 
 impl<I: Idd> Driver<I> {
@@ -485,8 +535,6 @@ impl<I: Idd> Driver<I> {
             HandleState {
                 pending: 0,
                 major: request.interface_major,
-                // The lower of the two; while the driver's minor is 0 that is always 0.
-                #[allow(clippy::unnecessary_min_or_max, reason = "INTERFACE_MINOR is 0 now")]
                 minor: request.interface_minor.min(INTERFACE_MINOR),
                 caller,
             },
@@ -535,9 +583,14 @@ impl<I: Idd> Driver<I> {
             .ok_or(Status::QuotaExceeded)?;
             let id = t.last_id.checked_add(1).ok_or(Status::Unsuccessful)?;
             // A place in the handle's events, made at its first ADD; taken only by
-            // monitors whose `Gone` the program has not read (`EVENT_PLACES`).
+            // monitors whose `Gone` the program has not read (`EVENT_PLACES`). Its own
+            // status from minor 1; a handle of minor 0 gets the 1.0 answer.
             if !t.events.entry(handle).or_default().reserve(id) {
-                return Err(Status::QuotaExceeded);
+                return Err(if state.minor >= 1 {
+                    Status::Retry
+                } else {
+                    Status::QuotaExceeded
+                });
             }
             t.last_id = id;
             let cell = Arc::new(Mutex::new(None));
@@ -607,7 +660,9 @@ impl<I: Idd> Driver<I> {
                     e.target = arrival.target_id;
                 }
                 // Events made while Windows made it (a swap chain at once, for a place
-                // Windows remembered) go out now that the program learns the id.
+                // Windows remembered) go out now that the program learns the id. The
+                // reply may still reach the program after them (a completion port keeps
+                // no order), so the program holds events of an id it does not know yet.
                 if let Some(events) = t.events.get_mut(&handle) {
                     events.ready(id);
                 }
@@ -1116,6 +1171,40 @@ impl<I: Idd> Driver<I> {
         }
     }
 
+    /// Completes `handle`'s waiting `WAIT_EVENT` calls in `queue` while it has events
+    /// ([`Idd::wake`], and right after a call was put to wait); a call of a handle
+    /// that closed is cancelled.
+    ///
+    /// A call found with no event is outside the queue until it is put back, and a
+    /// wake on another thread in that time finds no call to complete. So after putting
+    /// it back this looks again, and goes on while there is an event to give or the
+    /// handle closed.
+    pub fn deliver(&self, queue: &impl Waiting, handle: HandleId) {
+        while let Some(call) = queue.retrieve(handle) {
+            match self.take_event(handle) {
+                Taken::Event(event) => queue.finish(call, Some(&event)),
+                Taken::Closed => queue.finish(call, None),
+                Taken::Nothing => {
+                    if let Err(call) = queue.requeue(call) {
+                        self.wait_cancelled(handle);
+                        queue.finish(call, None);
+                        return;
+                    }
+                    if !self.deliverable(handle) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether [`Driver::take_event`] would find something for `handle`: an event, or
+    /// the handle closed.
+    fn deliverable(&self, handle: HandleId) -> bool {
+        let t = lock(&self.table);
+        !t.handles.contains_key(&handle) || t.events.get(&handle).is_some_and(Events::any)
+    }
+
     /// A pending `WAIT_EVENT` of `handle` ended without an event (cancelled).
     pub fn wait_cancelled(&self, handle: HandleId) {
         if let Some(h) = lock(&self.table).handles.get_mut(&handle) {
@@ -1126,12 +1215,19 @@ impl<I: Idd> Driver<I> {
     /// A frame thread is about to make a new set of textures for monitor `id`: the
     /// generation they get, and the user of the monitor's handle, the only one their
     /// security descriptor lets in. `None` if the monitor is gone.
+    /// `None` also when the session gate is closed (see [`Driver::may_copy`]).
     pub fn textures_begin(&self, id: u32) -> Option<(u32, Sid)> {
+        let console = self.idd.console_session();
         let mut t = lock(&self.table);
-        let owner = t
-            .entry(id)
-            .filter(|e| e.state != State::Departing)
-            .map(|e| e.owner)?;
+        let owner = match t.gate_for(id, console) {
+            Posting::Open(owner) => owner,
+            Posting::Gone => return None,
+            Posting::Left => {
+                drop(t);
+                self.idd.session_left();
+                return None;
+            }
+        };
         let user = t.handles.get(&owner)?.caller?.user;
         let e = t.entry_mut(id)?;
         e.textures = match e.textures.wrapping_add(1) {
@@ -1148,28 +1244,38 @@ impl<I: Idd> Driver<I> {
         let console = self.idd.console_session();
         let wake = {
             let mut t = lock(&self.table);
-            let Some(owner) = t
-                .entry(id)
-                .filter(|e| e.state != State::Departing)
-                .map(|e| e.owner)
-            else {
-                return;
+            let owner = match t.gate_for(id, console) {
+                Posting::Open(owner) => owner,
+                Posting::Gone => return,
+                Posting::Left => {
+                    drop(t);
+                    self.idd.session_left();
+                    return;
+                }
             };
-            let session = t
-                .handles
-                .get(&owner)
-                .and_then(|h| h.caller)
-                .map(|c| c.session);
-            if console.is_none() || session != console {
-                drop(t);
-                self.idd.session_left();
-                return;
-            }
             push(&mut t, owner);
             t.waiting(owner).then_some(owner)
         };
         if let Some(handle) = wake {
             self.idd.wake(handle);
+        }
+    }
+
+    /// Whether a frame of monitor `id` may go into its textures: the monitor is live and
+    /// the session gate is open (INTERFACE.md, section 11). The frame thread asks before
+    /// it takes a texture, so that no frame is written where a program of a session
+    /// that left the console can still read it. If the gate is closed,
+    /// [`Idd::session_left`] has the handle's monitors removed.
+    pub fn may_copy(&self, id: u32) -> bool {
+        let console = self.idd.console_session();
+        let gate = lock(&self.table).gate_for(id, console);
+        match gate {
+            Posting::Open(_) => true,
+            Posting::Gone => false,
+            Posting::Left => {
+                self.idd.session_left();
+                false
+            }
         }
     }
 
@@ -1198,8 +1304,8 @@ impl<I: Idd> Driver<I> {
 
     /// Monitor `id`'s cursor moved or changed; `shape` is a new shape, kept as the
     /// current one with a new id only if the session gate lets the event through. A
-    /// shape larger than `CURSOR_MAX_SIDE` is not kept, and the event carries the old
-    /// shape's id.
+    /// shape larger than `CURSOR_MAX_SIDE` is not kept and drops the old one: while
+    /// the monitor has no shape, the event says hidden, with shape id 0.
     pub fn post_cursor(
         &self,
         id: u32,
@@ -1214,9 +1320,10 @@ impl<I: Idd> Driver<I> {
             };
             let shape_id = {
                 let mut store = lock(&store);
-                shape
-                    .and_then(|new| store.set(new))
-                    .unwrap_or_else(|| store.id())
+                match shape {
+                    Some(new) => store.set(new),
+                    None => store.id(),
+                }
             };
             if let Some(events) = t.events.get_mut(&owner) {
                 events.cursor(
@@ -1224,7 +1331,7 @@ impl<I: Idd> Driver<I> {
                     Cursor {
                         x,
                         y,
-                        visible,
+                        visible: visible && shape_id != 0,
                         shape_id,
                     },
                 );
@@ -1238,7 +1345,8 @@ impl<I: Idd> Driver<I> {
     /// # Errors
     ///
     /// [`Status::InvalidDeviceState`] before `VERSION`, [`Status::BufferTooSmall`] for
-    /// a buffer shorter than [`CURSOR_SHAPE_BUFFER`], [`Status::NotFound`] for a monitor
+    /// a buffer shorter than [`CURSOR_SHAPE_BUFFER`], [`Status::InvalidParameter`] for
+    /// one longer than [`CURSOR_SHAPE_OUTPUT_MAX`], [`Status::NotFound`] for a monitor
     /// the handle does not own or a shape that is not current.
     pub fn cursor_shape(
         &self,
@@ -1251,6 +1359,9 @@ impl<I: Idd> Driver<I> {
             t.usable(handle)?;
             if out.len() < CURSOR_SHAPE_BUFFER {
                 return Err(Status::BufferTooSmall);
+            }
+            if out.len() > CURSOR_SHAPE_OUTPUT_MAX {
+                return Err(Status::InvalidParameter);
             }
             Arc::clone(&t.owned(handle, request.monitor)?.shape)
         };

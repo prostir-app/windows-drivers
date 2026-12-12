@@ -28,7 +28,7 @@ pub const INTERFACE_GUID: Guid = Guid {
 /// majors are equal (INTERFACE.md, section 4).
 pub const INTERFACE_MAJOR: u16 = 1;
 /// Interface minor version: raised by every addition.
-pub const INTERFACE_MINOR: u16 = 0;
+pub const INTERFACE_MINOR: u16 = 1;
 
 // Limits (INTERFACE.md, section 9). `MAX_MONITORS` is the driver's own.
 
@@ -60,6 +60,14 @@ pub const CURSOR_MAX_SIDE: u32 = 256;
 /// largest shape, 32-bit each.
 pub const CURSOR_SHAPE_BUFFER: usize =
     CursorShapeReply::MIN_SIZE + (CURSOR_MAX_SIDE * CURSOR_MAX_SIDE * 4) as usize;
+/// The longest output buffer of [`IOCTL_CURSOR_SHAPE`]; a longer one is refused.
+pub const CURSOR_SHAPE_OUTPUT_MAX: usize = 512 * 1024;
+/// The longest output buffer of [`IOCTL_WAIT_EVENT`]; a longer one is refused. Pending
+/// calls are held in the driver host, so their buffers are kept small.
+pub const WAIT_EVENT_OUTPUT_MAX: usize = 4096;
+
+const _: () = assert!(CURSOR_SHAPE_OUTPUT_MAX >= CURSOR_SHAPE_BUFFER);
+const _: () = assert!(WAIT_EVENT_OUTPUT_MAX >= Event::MIN_SIZE);
 
 const fn call(function: u32, access: u32) -> u32 {
     ctl_code(FILE_DEVICE_UNKNOWN, function, METHOD_BUFFERED, access)

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use prostir_driver_interface::display::{
-    ADD_CURSOR_IN_FRAME, ADD_HDR10, FEATURE_HDR10, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
-    TEXTURE_NAME_MAX, TEXTURE_RING,
+    ADD_CURSOR_IN_FRAME, ADD_HDR10, CURSOR_SHAPE_OUTPUT_MAX, FEATURE_HDR10, MAX_HANDLES,
+    MAX_HANDLES_PER_USER, MonitorName, TEXTURE_NAME_MAX, TEXTURE_RING,
 };
 
 use super::*;
@@ -1701,29 +1701,49 @@ fn the_session_gate_stops_events_and_removes_monitors() {
     assert!(calls(&d).is_empty());
 }
 
-#[test]
-fn undelivered_gones_fill_the_event_space() {
-    let d = driver();
+/// Fills `h`'s event space with undelivered `Gone` events: 16 monitors fail at each
+/// of two adapter restarts, and the program reads nothing.
+fn fill_with_gones(d: &Driver<Fake>, h: HandleId) {
     let mut gone = 0;
-    // Each round, 16 monitors fail at a restart, and the program reads nothing.
     for round in 0..2u32 {
         for serial in 0..16 {
-            d.add(A, Some(&ME), &add(round * 100 + serial)).unwrap();
+            d.add(h, Some(&ME), &add(round * 100 + serial)).unwrap();
         }
         assert!(d.adapter_stopped());
         *d.idd().refuse.lock().unwrap() = true;
         d.adapter_started(round + 2);
         *d.idd().refuse.lock().unwrap() = false;
         gone += 16;
-        assert_eq!(count(&d), 0);
+        assert_eq!(count(d), 0);
     }
     assert_eq!(gone, EVENT_PLACES);
-    assert_eq!(d.add(A, Some(&ME), &add(500)), Err(Status::QuotaExceeded));
+}
+
+#[test]
+fn undelivered_gones_fill_the_event_space() {
+    let d = driver();
+    fill_with_gones(&d, A);
+    // Its own status from minor 1, not the monitor count's.
+    assert_eq!(d.add(A, Some(&ME), &add(500)), Err(Status::Retry));
     // Another handle is not held up.
     assert!(d.add(B, Some(&ME), &add(500)).is_ok());
     // One `Gone` read frees one place.
     assert!(matches!(d.wait_event(A), Ok(Some(Event::Gone { .. }))));
     assert!(d.add(A, Some(&ME), &add(501)).is_ok());
+}
+
+#[test]
+fn a_handle_of_minor_0_gets_the_1_0_answer_for_a_full_event_space() {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    let v10 = VersionRequest {
+        interface_major: INTERFACE_MAJOR,
+        interface_minor: 0,
+    };
+    d.version(A, true, &v10, Some(ME)).unwrap();
+    fill_with_gones(&d, A);
+    assert_eq!(d.add(A, Some(&ME), &add(500)), Err(Status::QuotaExceeded));
 }
 
 fn shape(width: u32, height: u32, fill: u8) -> (Vec<u8>, NewShape<'static>) {
@@ -1801,12 +1821,37 @@ fn cursor_shapes() {
         d.cursor_shape(HandleId(0xC), &request, &mut out),
         Err(Status::InvalidDeviceState)
     );
-    // A shape larger than 256 by 256 is not kept.
+    // An output buffer longer than any reply needs is refused.
+    let mut long = vec![0u8; CURSOR_SHAPE_OUTPUT_MAX + 1];
+    assert_eq!(
+        d.cursor_shape(A, &request, &mut long),
+        Err(Status::InvalidParameter)
+    );
+    assert!(
+        d.cursor_shape(A, &request, &mut long[..CURSOR_SHAPE_OUTPUT_MAX])
+            .is_ok()
+    );
+    // A shape larger than 256 by 256 is not kept, and the old one is not drawn: the
+    // cursor is hidden, with no shape, until a shape that fits comes.
     let (_, big) = shape(257, 4, 1);
     d.post_cursor(id, 0, 0, true, Some(&big));
     assert!(matches!(
         drain(&d, A).as_slice(),
-        [Event::Cursor { shape_id: 1, .. }]
+        [Event::Cursor {
+            shape_id: 0,
+            visible: false,
+            ..
+        }]
+    ));
+    assert_eq!(d.cursor_shape(A, &request, &mut out), Err(Status::NotFound));
+    d.post_cursor(id, 5, 5, true, None);
+    assert!(matches!(
+        drain(&d, A).as_slice(),
+        [Event::Cursor {
+            shape_id: 0,
+            visible: false,
+            ..
+        }]
     ));
     // A new shape gets a new id; the old one is no longer found.
     let (_, other) = shape(256, 256, 9);
@@ -1836,10 +1881,16 @@ fn shape_sizes_are_checked() {
             ..ok
         },
     ] {
-        assert_eq!(s.set(&bad), None, "{bad:?}");
+        assert_eq!(s.set(&bad), 0, "{bad:?}");
     }
-    assert_eq!(s.set(&ok), Some(1));
+    assert_eq!(s.set(&ok), 1);
     assert_eq!(s.id(), 1);
+    // A refused shape drops the current one; ids are not reused.
+    assert_eq!(s.set(&NewShape { width: 0, ..ok }), 0);
+    assert_eq!(s.id(), 0);
+    let mut out = vec![0u8; CURSOR_SHAPE_BUFFER];
+    assert_eq!(s.write(1, &mut out), Err(Status::NotFound));
+    assert_eq!(s.set(&ok), 2);
 }
 
 #[test]
@@ -1867,4 +1918,134 @@ fn the_ring_takes_free_textures_first_then_the_oldest() {
     // Out of range is ignored.
     ring.wrote(3, 9);
     assert_eq!(keys(&ring).len(), 6);
+}
+
+#[test]
+fn no_frame_is_written_after_the_session_gate_closes() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    assert!(d.may_copy(id));
+    assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+    // Another session is on the console: the frame thread writes no frame and makes
+    // no textures, even before the sweep removes the monitor.
+    *d.idd().console.lock().unwrap() = Some(2);
+    assert!(!d.may_copy(id));
+    assert_eq!(d.textures_begin(id), None);
+    assert_eq!(*d.idd().left.lock().unwrap(), 2);
+    // No console session at all: the same.
+    *d.idd().console.lock().unwrap() = None;
+    assert!(!d.may_copy(id));
+    d.sweep_sessions();
+    // The monitor is gone: nothing to write, and no new sweep asked for.
+    *d.idd().console.lock().unwrap() = Some(1);
+    assert!(!d.may_copy(id));
+    assert_eq!(*d.idd().left.lock().unwrap(), 3);
+    assert!(!d.may_copy(999));
+}
+
+/// What runs while a call is outside the fake queue.
+type Between<'a> = Option<Box<dyn FnOnce(&Queue<'a>) + 'a>>;
+
+/// A fake queue of waiting calls, for one handle. `between` runs while a call is
+/// outside the queue on its way back, as another thread would.
+#[derive(Default)]
+struct Queue<'a> {
+    calls: std::cell::RefCell<Vec<u32>>,
+    finished: std::cell::RefCell<Vec<(u32, Option<Event>)>>,
+    between: std::cell::RefCell<Between<'a>>,
+    refuse: std::cell::Cell<bool>,
+}
+
+impl Waiting for Queue<'_> {
+    type Call = u32;
+
+    fn retrieve(&self, _: HandleId) -> Option<u32> {
+        self.calls.borrow_mut().pop()
+    }
+
+    fn requeue(&self, call: u32) -> Result<(), u32> {
+        let between = self.between.borrow_mut().take();
+        if let Some(between) = between {
+            between(self);
+        }
+        if self.refuse.get() {
+            return Err(call);
+        }
+        self.calls.borrow_mut().push(call);
+        Ok(())
+    }
+
+    fn finish(&self, call: u32, event: Option<&Event>) {
+        self.finished.borrow_mut().push((call, event.copied()));
+    }
+}
+
+#[test]
+fn an_event_posted_while_a_call_is_out_of_the_queue_is_delivered() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    drain(&d, A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    let q = Queue::default();
+    q.calls.borrow_mut().push(1);
+    // While the call is out, an event comes and its wake finds no call.
+    *q.between.borrow_mut() = Some(Box::new(|q: &Queue<'_>| {
+        d.post_cursor(id, 1, 2, true, None);
+        d.deliver(q, A);
+        assert!(q.finished.borrow().is_empty());
+    }));
+    d.deliver(&q, A);
+    assert_eq!(
+        *q.finished.borrow(),
+        [(
+            1,
+            Some(Event::Cursor {
+                monitor: id,
+                x: 1,
+                y: 2,
+                visible: false,
+                shape_id: 0
+            })
+        )]
+    );
+    assert!(q.calls.borrow().is_empty());
+    // With no event, the call goes back and waits.
+    assert_eq!(d.wait_event(A), Ok(None));
+    q.calls.borrow_mut().push(2);
+    d.deliver(&q, A);
+    assert_eq!(*q.calls.borrow(), [2]);
+    assert_eq!(q.finished.borrow().len(), 1);
+}
+
+#[test]
+fn a_handle_closed_while_a_call_is_out_of_the_queue_cancels_it() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    drain(&d, A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    let q = Queue::default();
+    q.calls.borrow_mut().push(1);
+    // The handle's cleanup runs while the call is out: it cancels no call.
+    *q.between.borrow_mut() = Some(Box::new(|_: &Queue<'_>| d.cleanup(A)));
+    d.deliver(&q, A);
+    assert_eq!(*q.finished.borrow(), [(1, None)]);
+    assert!(q.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_call_the_queue_does_not_take_back_is_cancelled() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    drain(&d, A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    let q = Queue::default();
+    q.calls.borrow_mut().push(1);
+    q.refuse.set(true);
+    d.deliver(&q, A);
+    assert_eq!(*q.finished.borrow(), [(1, None)]);
+    // It no longer counts as pending.
+    for _ in 0..WAIT_EVENT_MAX_PENDING {
+        assert_eq!(d.wait_event(A), Ok(None));
+    }
+    assert_eq!(d.wait_event(A), Err(Status::QuotaExceeded));
 }
