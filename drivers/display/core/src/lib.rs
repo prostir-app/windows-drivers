@@ -1,6 +1,7 @@
 //! The rules of Prostir Display without Windows: the monitor table, which handle owns
-//! which monitor, the checks of every call, the limits, the session gate and the
-//! `ConnectorIndex` (ARCHITECTURE.md, section 2).
+//! which monitor, the checks of every call, the limits, the session gate, each handle's
+//! events, the texture ring's keys, the cursor shape and the `ConnectorIndex`
+//! (ARCHITECTURE.md, section 2).
 //!
 //! Everything Windows does reaches this crate through the [`Idd`] trait: the driver
 //! implements it over IddCx, and the tests fake it. So the rules are tested on any OS,
@@ -35,15 +36,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 pub use prostir_display_edid::{Mode, Timing};
 use prostir_driver_interface::display::{
-    ADD_HDR10, AddReply, AddRequest, FEATURE_HDR10, INTERFACE_MAJOR, INTERFACE_MINOR, MAX_HANDLES,
-    MAX_HANDLES_PER_USER, MonitorName, RemoveRequest, SetRenderAdapterRequest, UPDATE_IN_PLACE,
-    UPDATE_MADE_AGAIN, UPDATE_OLD_MODE_RESTORED, UpdateModeReply, UpdateModeRequest,
-    VersionRequest,
+    ADD_HDR10, AddReply, AddRequest, CURSOR_SHAPE_BUFFER, CURSOR_SHAPE_OUTPUT_MAX,
+    CursorShapeRequest, Event, FEATURE_HDR10, GONE_FAILED, GONE_SESSION, INTERFACE_MAJOR,
+    INTERFACE_MINOR, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName, RemoveRequest,
+    SetRenderAdapterRequest, UPDATE_IN_PLACE, UPDATE_MADE_AGAIN, UPDATE_OLD_MODE_RESTORED,
+    UpdateModeReply, UpdateModeRequest, VersionRequest, WAIT_EVENT_MAX_PENDING,
 };
 use prostir_driver_interface::{Guid, Luid, Message, Status};
 
+mod events;
 #[cfg(test)]
 mod tests;
+
+pub use events::{Cursor, EVENT_PLACES, Events, Frame, NewShape, Ring, Shape, Textures, Try};
 
 /// The most monitors the driver offers Windows, all handles together: 16.
 ///
@@ -182,6 +187,51 @@ pub trait Idd {
 
     /// The console session (`WTSGetActiveConsoleSessionId`), if there is one.
     fn console_session(&self) -> Option<u32>;
+
+    /// `handle` has events and pending `WAIT_EVENT` calls: complete them, each with
+    /// [`Driver::take_event`]. Called without any lock held.
+    fn wake(&self, handle: HandleId);
+
+    /// The session of a handle with monitors left the console: run
+    /// [`Driver::sweep_sessions`] soon, on a thread that is not a frame thread (it
+    /// departs monitors, which stops their frame threads). Called without any lock held.
+    fn session_left(&self);
+}
+
+/// The queue of a handle's waiting `WAIT_EVENT` calls: WDF's manual queue in the
+/// driver, a fake in the tests. [`Driver::deliver`] completes the calls.
+pub trait Waiting {
+    /// A waiting call.
+    type Call;
+
+    /// Takes one waiting call of `handle` out of the queue; `None` if it has none there.
+    fn retrieve(&self, handle: HandleId) -> Option<Self::Call>;
+
+    /// Puts a call taken by [`Waiting::retrieve`] back. On an error the call is given
+    /// back, still to be finished.
+    ///
+    /// # Errors
+    ///
+    /// The call, if the queue does not take it back.
+    fn requeue(&self, call: Self::Call) -> Result<(), Self::Call>;
+
+    /// Completes a call with `event`, or as cancelled for `None`.
+    fn finish(&self, call: Self::Call, event: Option<&Event>);
+}
+
+/// What [`Driver::take_event`] found for a pending `WAIT_EVENT`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one at a time, on the stack, as the interface's `Event`"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// Complete the call with this event.
+    Event(Event),
+    /// No event: the call waits again.
+    Nothing,
+    /// The handle is closed: complete the call as cancelled.
+    Closed,
 }
 
 /// The driver's rules and state, over an [`Idd`].
@@ -226,6 +276,8 @@ struct Table<A, M> {
     /// The `SET_RENDER_ADAPTER` preference; zero for none.
     render: Luid,
     handles: BTreeMap<HandleId, HandleState>,
+    /// Each handle's undelivered events, made at its first `ADD`.
+    events: BTreeMap<HandleId, Events>,
     monitors: Vec<Entry<M>>,
     /// The last monitor id given; ids are never 0 and never given twice.
     last_id: u32,
@@ -235,12 +287,11 @@ struct Table<A, M> {
 
 #[derive(Debug, Clone, Copy)]
 struct HandleState {
+    /// `WAIT_EVENT` calls waiting for an event.
+    pending: u32,
     major: u16,
-    /// The handle's minor: the lower of the program's and the driver's (#4 uses it).
-    #[allow(
-        dead_code,
-        reason = "events and features follow the handle's minor (#4)"
-    )]
+    /// The handle's minor: the lower of the program's and the driver's. The driver
+    /// behaves as that minor (INTERFACE.md, section 4).
     minor: u16,
     caller: Option<Caller>,
 }
@@ -286,6 +337,10 @@ struct Entry<M> {
     made_on: u64,
     /// The IddCx object, behind the monitor's own lock.
     cell: Arc<Mutex<Option<M>>>,
+    /// The generation of its newest set of textures; 0 before the first.
+    textures: u32,
+    /// Its current cursor shape, behind a lock of its own, taken after the table's.
+    shape: Arc<Mutex<Shape>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -325,6 +380,63 @@ impl<A: Copy, M> Table<A, M> {
         let entry = self.entry(id)?;
         self.adapter.filter(|_| entry.made_on == self.generation)
     }
+
+    /// Removes a monitor that never was, or was removed on request: from the table, and
+    /// its place in its handle's events with whatever it had undelivered.
+    fn forget(&mut self, id: u32) {
+        let owner = self.entry(id).map(|e| e.owner);
+        self.monitors.retain(|e| e.id != id);
+        if let Some(events) = owner.and_then(|o| self.events.get_mut(&o)) {
+            events.release(id);
+        }
+    }
+
+    /// Removes a monitor that is gone (`GONE_*` `reason`); its handle, if that handle
+    /// now has an event for a pending call.
+    fn gone(&mut self, id: u32, reason: u32) -> Option<HandleId> {
+        let owner = self.entry(id).map(|e| e.owner)?;
+        self.monitors.retain(|e| e.id != id);
+        self.events.get_mut(&owner)?.gone(id, reason);
+        self.waiting(owner).then_some(owner)
+    }
+
+    /// Whether `handle` has both an event and a pending `WAIT_EVENT`.
+    fn waiting(&self, handle: HandleId) -> bool {
+        self.handles.get(&handle).is_some_and(|h| h.pending > 0)
+            && self.events.get(&handle).is_some_and(Events::any)
+    }
+
+    /// Whether monitor `id` may post and write frames: the session gate (INTERFACE.md,
+    /// section 11), the handle's session still being the console's.
+    fn gate_for(&self, id: u32, console: Option<u32>) -> Posting {
+        let Some(owner) = self
+            .entry(id)
+            .filter(|e| e.state != State::Departing)
+            .map(|e| e.owner)
+        else {
+            return Posting::Gone;
+        };
+        let session = self
+            .handles
+            .get(&owner)
+            .and_then(|h| h.caller)
+            .map(|c| c.session);
+        if console.is_none() || session != console {
+            Posting::Left
+        } else {
+            Posting::Open(owner)
+        }
+    }
+}
+
+/// What [`Table::gate_for`] found for a monitor.
+enum Posting {
+    /// The gate is open; the monitor's handle.
+    Open(HandleId),
+    /// The monitor is gone or departing.
+    Gone,
+    /// The handle's session left the console.
+    Left,
 }
 
 impl<I: Idd> Driver<I> {
@@ -338,6 +450,7 @@ impl<I: Idd> Driver<I> {
                 generation: 0,
                 render: Luid::default(),
                 handles: BTreeMap::new(),
+                events: BTreeMap::new(),
                 monitors: Vec::with_capacity(MAX_MONITORS as usize),
                 last_id: 0,
                 in_flight: 0,
@@ -420,9 +533,8 @@ impl<I: Idd> Driver<I> {
         t.handles.insert(
             handle,
             HandleState {
+                pending: 0,
                 major: request.interface_major,
-                // The lower of the two; while the driver's minor is 0 that is always 0.
-                #[allow(clippy::unnecessary_min_or_max, reason = "INTERFACE_MINOR is 0 now")]
                 minor: request.interface_minor.min(INTERFACE_MINOR),
                 caller,
             },
@@ -470,6 +582,16 @@ impl<I: Idd> Driver<I> {
             })
             .ok_or(Status::QuotaExceeded)?;
             let id = t.last_id.checked_add(1).ok_or(Status::Unsuccessful)?;
+            // A place in the handle's events, made at its first ADD; taken only by
+            // monitors whose `Gone` the program has not read (`EVENT_PLACES`). Its own
+            // status from minor 1; a handle of minor 0 gets the 1.0 answer.
+            if !t.events.entry(handle).or_default().reserve(id) {
+                return Err(if state.minor >= 1 {
+                    Status::Retry
+                } else {
+                    Status::QuotaExceeded
+                });
+            }
             t.last_id = id;
             let cell = Arc::new(Mutex::new(None));
             let generation = t.generation;
@@ -488,6 +610,8 @@ impl<I: Idd> Driver<I> {
                 orphan: false,
                 made_on: generation,
                 cell: Arc::clone(&cell),
+                textures: 0,
+                shape: Arc::default(),
             });
             (id, connector, edid, generation, cell)
         };
@@ -502,11 +626,11 @@ impl<I: Idd> Driver<I> {
             // Checked before `begin`: an `InFlight` dropped while `t` is held would lock
             // the table again on this thread.
             if t.entry(id).is_none_or(|e| e.orphan) {
-                t.monitors.retain(|e| e.id != id);
+                t.forget(id);
                 return Err(Status::Cancelled);
             }
             let Some(started) = self.begin(&mut t, generation) else {
-                t.monitors.retain(|e| e.id != id);
+                t.forget(id);
                 return Err(Status::DeviceNotReady);
             };
             started
@@ -535,6 +659,18 @@ impl<I: Idd> Driver<I> {
                     e.luid = arrival.adapter_luid;
                     e.target = arrival.target_id;
                 }
+                // Events made while Windows made it (a swap chain at once, for a place
+                // Windows remembered) go out now that the program learns the id. The
+                // reply may still reach the program after them (a completion port keeps
+                // no order), so the program holds events of an id it does not know yet.
+                if let Some(events) = t.events.get_mut(&handle) {
+                    events.ready(id);
+                }
+                let wake = t.waiting(handle);
+                drop(t);
+                if wake {
+                    self.idd.wake(handle);
+                }
                 Ok(AddReply {
                     monitor: id,
                     adapter_luid: arrival.adapter_luid,
@@ -543,7 +679,7 @@ impl<I: Idd> Driver<I> {
             }
             Ok(arrival) => {
                 // The handle closed, or the adapter stopped, while Windows made it.
-                t.monitors.retain(|e| e.id != id);
+                t.forget(id);
                 let flight = self.begin(&mut t, generation);
                 drop(t);
                 match flight {
@@ -555,7 +691,7 @@ impl<I: Idd> Driver<I> {
                 }
             }
             Err(status) => {
-                t.monitors.retain(|e| e.id != id);
+                t.forget(id);
                 Err(status)
             }
         }
@@ -679,7 +815,7 @@ impl<I: Idd> Driver<I> {
         mode: Mode,
     ) -> Result<UpdateModeReply, Status> {
         let id = again.id;
-        // TODO(#4): no `Gone` or `Arrived` event for this: the id and target stay.
+        // No `Arrived` for this: the reply carries the CCD ids.
         if let Some(monitor) = slot.take() {
             self.idd.depart(monitor);
         }
@@ -728,8 +864,11 @@ impl<I: Idd> Driver<I> {
                 })
             }
             Err(status) => {
-                t.monitors.retain(|e| e.id != id);
-                // TODO(#4): a `Gone` event with `GONE_FAILED`.
+                let wake = t.gone(id, GONE_FAILED);
+                drop(t);
+                if let Some(handle) = wake {
+                    self.idd.wake(handle);
+                }
                 Err(status)
             }
         }
@@ -781,6 +920,10 @@ impl<I: Idd> Driver<I> {
             Arc::clone(&entry.cell)
         };
         self.depart(request.monitor, &cell);
+        // Removed on request: its undelivered events go, and no `Gone` comes.
+        if let Some(events) = lock(&self.table).events.get_mut(&handle) {
+            events.release(request.monitor);
+        }
         Ok(())
     }
 
@@ -816,6 +959,7 @@ impl<I: Idd> Driver<I> {
         let departing: Vec<_> = {
             let mut t = lock(&self.table);
             t.handles.remove(&handle);
+            t.events.remove(&handle);
             t.monitors
                 .iter_mut()
                 .filter(|e| e.owner == handle)
@@ -923,18 +1067,34 @@ impl<I: Idd> Driver<I> {
         match made {
             Ok(arrival) if fresh => {
                 *slot = Some(arrival.monitor);
+                let mut owner = None;
                 if let Some(e) = t.entry_mut(id) {
                     e.made_on = generation;
                     e.made_with = e.mode;
                     e.luid = arrival.adapter_luid;
                     e.target = arrival.target_id;
+                    owner = Some(e.owner);
                 }
-                // TODO(#4): an `Arrived` event with the new CCD ids.
+                let wake = owner.filter(|&o| {
+                    if let Some(events) = t.events.get_mut(&o) {
+                        events.arrived(id, arrival.adapter_luid, arrival.target_id);
+                    }
+                    t.waiting(o)
+                });
+                drop(t);
+                drop(slot);
+                if let Some(handle) = wake {
+                    self.idd.wake(handle);
+                }
             }
             Err(_) if fresh => {
                 *slot = None;
-                t.monitors.retain(|e| e.id != id);
-                // TODO(#4): a `Gone` event with `GONE_FAILED`.
+                let wake = t.gone(id, GONE_FAILED);
+                drop(t);
+                drop(slot);
+                if let Some(handle) = wake {
+                    self.idd.wake(handle);
+                }
             }
             // The adapter stopped again meanwhile: the monitor waits for its next start.
             _ => {
@@ -967,6 +1127,292 @@ impl<I: Idd> Driver<I> {
     /// [`Driver::cleanup`], again, for what a call still running at cleanup added.
     pub fn close(&self, handle: HandleId) {
         self.cleanup(handle);
+    }
+    /// `WAIT_EVENT`: the handle's next event, or `None` when the call is to wait. A
+    /// waiting call counts as pending until [`Driver::take_event`] gives it an event,
+    /// or [`Driver::wait_cancelled`].
+    ///
+    /// # Errors
+    ///
+    /// [`Status::InvalidDeviceState`] before `VERSION`, [`Status::QuotaExceeded`] with
+    /// [`WAIT_EVENT_MAX_PENDING`] calls pending.
+    pub fn wait_event(&self, handle: HandleId) -> Result<Option<Event>, Status> {
+        let mut t = lock(&self.table);
+        t.usable(handle)?;
+        if let Some(event) = t.events.get_mut(&handle).and_then(Events::take) {
+            return Ok(Some(event));
+        }
+        let h = t
+            .handles
+            .get_mut(&handle)
+            .ok_or(Status::InvalidDeviceState)?;
+        if h.pending >= WAIT_EVENT_MAX_PENDING {
+            return Err(Status::QuotaExceeded);
+        }
+        h.pending = h.pending.saturating_add(1);
+        Ok(None)
+    }
+
+    /// The event for one pending `WAIT_EVENT` of `handle`, from [`Idd::wake`] or right
+    /// after the call was put to wait.
+    pub fn take_event(&self, handle: HandleId) -> Taken {
+        let mut t = lock(&self.table);
+        if !t.handles.contains_key(&handle) {
+            return Taken::Closed;
+        }
+        match t.events.get_mut(&handle).and_then(Events::take) {
+            Some(event) => {
+                if let Some(h) = t.handles.get_mut(&handle) {
+                    h.pending = h.pending.saturating_sub(1);
+                }
+                Taken::Event(event)
+            }
+            None => Taken::Nothing,
+        }
+    }
+
+    /// Completes `handle`'s waiting `WAIT_EVENT` calls in `queue` while it has events
+    /// ([`Idd::wake`], and right after a call was put to wait); a call of a handle
+    /// that closed is cancelled.
+    ///
+    /// A call found with no event is outside the queue until it is put back, and a
+    /// wake on another thread in that time finds no call to complete. So after putting
+    /// it back this looks again, and goes on while there is an event to give or the
+    /// handle closed.
+    pub fn deliver(&self, queue: &impl Waiting, handle: HandleId) {
+        while let Some(call) = queue.retrieve(handle) {
+            match self.take_event(handle) {
+                Taken::Event(event) => queue.finish(call, Some(&event)),
+                Taken::Closed => queue.finish(call, None),
+                Taken::Nothing => {
+                    if let Err(call) = queue.requeue(call) {
+                        self.wait_cancelled(handle);
+                        queue.finish(call, None);
+                        return;
+                    }
+                    if !self.deliverable(handle) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether [`Driver::take_event`] would find something for `handle`: an event, or
+    /// the handle closed.
+    fn deliverable(&self, handle: HandleId) -> bool {
+        let t = lock(&self.table);
+        !t.handles.contains_key(&handle) || t.events.get(&handle).is_some_and(Events::any)
+    }
+
+    /// A pending `WAIT_EVENT` of `handle` ended without an event (cancelled).
+    pub fn wait_cancelled(&self, handle: HandleId) {
+        if let Some(h) = lock(&self.table).handles.get_mut(&handle) {
+            h.pending = h.pending.saturating_sub(1);
+        }
+    }
+
+    /// A frame thread is about to make a new set of textures for monitor `id`: the
+    /// generation they get, and the user of the monitor's handle, the only one their
+    /// security descriptor lets in. `None` if the monitor is gone.
+    /// `None` also when the session gate is closed (see [`Driver::may_copy`]).
+    pub fn textures_begin(&self, id: u32) -> Option<(u32, Sid)> {
+        let console = self.idd.console_session();
+        let mut t = lock(&self.table);
+        let owner = match t.gate_for(id, console) {
+            Posting::Open(owner) => owner,
+            Posting::Gone => return None,
+            Posting::Left => {
+                drop(t);
+                self.idd.session_left();
+                return None;
+            }
+        };
+        let user = t.handles.get(&owner)?.caller?.user;
+        let e = t.entry_mut(id)?;
+        e.textures = match e.textures.wrapping_add(1) {
+            0 => 1,
+            g => g,
+        };
+        Some((e.textures, user))
+    }
+
+    /// Posts an event of monitor `id` to its handle, if the session gate lets it
+    /// (INTERFACE.md, section 11): the handle's session is still the console's. If not,
+    /// nothing is posted, and [`Idd::session_left`] has the handle's monitors removed.
+    fn post(&self, id: u32, push: impl FnOnce(&mut Table<I::Adapter, I::Monitor>, HandleId)) {
+        let console = self.idd.console_session();
+        let wake = {
+            let mut t = lock(&self.table);
+            let owner = match t.gate_for(id, console) {
+                Posting::Open(owner) => owner,
+                Posting::Gone => return,
+                Posting::Left => {
+                    drop(t);
+                    self.idd.session_left();
+                    return;
+                }
+            };
+            push(&mut t, owner);
+            t.waiting(owner).then_some(owner)
+        };
+        if let Some(handle) = wake {
+            self.idd.wake(handle);
+        }
+    }
+
+    /// Whether a frame of monitor `id` may go into its textures: the monitor is live and
+    /// the session gate is open (INTERFACE.md, section 11). The frame thread asks before
+    /// it takes a texture, so that no frame is written where a program of a session
+    /// that left the console can still read it. If the gate is closed,
+    /// [`Idd::session_left`] has the handle's monitors removed.
+    pub fn may_copy(&self, id: u32) -> bool {
+        let console = self.idd.console_session();
+        let gate = lock(&self.table).gate_for(id, console);
+        match gate {
+            Posting::Open(_) => true,
+            Posting::Gone => false,
+            Posting::Left => {
+                self.idd.session_left();
+                false
+            }
+        }
+    }
+
+    /// Monitor `id` has a new set of textures; posted only if it is still the newest.
+    pub fn post_textures(&self, id: u32, textures: Textures) {
+        self.post(id, |t, owner| {
+            if t.entry(id)
+                .is_some_and(|e| e.textures == textures.generation)
+                && let Some(events) = t.events.get_mut(&owner)
+            {
+                events.textures(id, textures);
+            }
+        });
+    }
+
+    /// Monitor `id` has a new frame; posted only if its textures are the newest.
+    pub fn post_frame(&self, id: u32, frame: Frame) {
+        self.post(id, |t, owner| {
+            if t.entry(id).is_some_and(|e| e.textures == frame.generation)
+                && let Some(events) = t.events.get_mut(&owner)
+            {
+                events.frame(id, frame);
+            }
+        });
+    }
+
+    /// Monitor `id`'s cursor moved or changed; `shape` is a new shape, kept as the
+    /// current one with a new id only if the session gate lets the event through. A
+    /// shape larger than `CURSOR_MAX_SIDE` is not kept and drops the old one: while
+    /// the monitor has no shape, the event says hidden, with shape id 0.
+    pub fn post_cursor(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        visible: bool,
+        shape: Option<&NewShape<'_>>,
+    ) {
+        self.post(id, |t, owner| {
+            let Some(store) = t.entry(id).map(|e| Arc::clone(&e.shape)) else {
+                return;
+            };
+            let shape_id = {
+                let mut store = lock(&store);
+                match shape {
+                    Some(new) => store.set(new),
+                    None => store.id(),
+                }
+            };
+            if let Some(events) = t.events.get_mut(&owner) {
+                events.cursor(
+                    id,
+                    Cursor {
+                        x,
+                        y,
+                        visible: visible && shape_id != 0,
+                        shape_id,
+                    },
+                );
+            }
+        });
+    }
+
+    /// `CURSOR_SHAPE`: writes the shape into `out`, the call's output buffer; the bytes
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// [`Status::InvalidDeviceState`] before `VERSION`, [`Status::BufferTooSmall`] for
+    /// a buffer shorter than [`CURSOR_SHAPE_BUFFER`], [`Status::InvalidParameter`] for
+    /// one longer than [`CURSOR_SHAPE_OUTPUT_MAX`], [`Status::NotFound`] for a monitor
+    /// the handle does not own or a shape that is not current.
+    pub fn cursor_shape(
+        &self,
+        handle: HandleId,
+        request: &CursorShapeRequest,
+        out: &mut [u8],
+    ) -> Result<usize, Status> {
+        let shape = {
+            let mut t = lock(&self.table);
+            t.usable(handle)?;
+            if out.len() < CURSOR_SHAPE_BUFFER {
+                return Err(Status::BufferTooSmall);
+            }
+            if out.len() > CURSOR_SHAPE_OUTPUT_MAX {
+                return Err(Status::InvalidParameter);
+            }
+            Arc::clone(&t.owned(handle, request.monitor)?.shape)
+        };
+        lock(&shape).write(request.id, out)
+    }
+
+    /// Removes the monitors of every handle whose session is not the console's, and
+    /// sends each a `Gone` with `GONE_SESSION` (the session gate, INTERFACE.md,
+    /// section 11). Run after [`Idd::session_left`], on a thread that is not a frame
+    /// thread.
+    pub fn sweep_sessions(&self) {
+        let console = self.idd.console_session();
+        let away: Vec<_> = {
+            let mut t = lock(&self.table);
+            let sessions: BTreeMap<HandleId, Option<u32>> = t
+                .handles
+                .iter()
+                .map(|(&h, s)| (h, s.caller.map(|c| c.session)))
+                .collect();
+            t.monitors
+                .iter_mut()
+                .filter(|e| e.state == State::Live)
+                .filter(|e| {
+                    console.is_none() || sessions.get(&e.owner).copied().flatten() != console
+                })
+                .map(|e| {
+                    e.state = State::Departing;
+                    (e.owner, e.id, Arc::clone(&e.cell))
+                })
+                .collect()
+        };
+        for (_, id, cell) in &away {
+            self.depart(*id, cell);
+        }
+        let mut wake: Vec<HandleId> = {
+            let mut t = lock(&self.table);
+            for (owner, id, _) in &away {
+                if let Some(events) = t.events.get_mut(owner) {
+                    events.gone(*id, GONE_SESSION);
+                }
+            }
+            away.iter()
+                .map(|&(owner, ..)| owner)
+                .filter(|&o| t.waiting(o))
+                .collect()
+        };
+        wake.sort_unstable();
+        wake.dedup();
+        for handle in wake {
+            self.idd.wake(handle);
+        }
     }
 }
 

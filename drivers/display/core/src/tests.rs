@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use prostir_driver_interface::display::{
-    ADD_CURSOR_IN_FRAME, ADD_HDR10, FEATURE_HDR10, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
+    ADD_CURSOR_IN_FRAME, ADD_HDR10, CURSOR_SHAPE_OUTPUT_MAX, FEATURE_HDR10, MAX_HANDLES,
+    MAX_HANDLES_PER_USER, MonitorName, TEXTURE_NAME_MAX, TEXTURE_RING,
 };
 
 use super::*;
@@ -37,6 +38,10 @@ struct Fake {
     refuse_update: Mutex<bool>,
     /// When set, `create_monitor` says it started, then waits to be let go.
     pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// The handles `wake` was called for.
+    woken: Mutex<Vec<HandleId>>,
+    /// How often `session_left` was called.
+    left: Mutex<usize>,
 }
 
 const LUID: Luid = Luid { low: 0x77, high: 0 };
@@ -91,6 +96,14 @@ impl Idd for Fake {
 
     fn console_session(&self) -> Option<u32> {
         *self.console.lock().unwrap()
+    }
+
+    fn wake(&self, handle: HandleId) {
+        self.woken.lock().unwrap().push(handle);
+    }
+
+    fn session_left(&self) {
+        *self.left.lock().unwrap() += 1;
     }
 }
 
@@ -1402,4 +1415,637 @@ fn the_refresh_rate_read_back_is_close() {
     for (&(from, bound), worst) in bounds.iter().zip(worst) {
         assert!(worst <= bound, "from {from} mHz: {worst} over {bound}");
     }
+}
+
+// Events, textures and the cursor (#4).
+
+fn names(seed: u16) -> [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING] {
+    let mut n = [[0; TEXTURE_NAME_MAX]; TEXTURE_RING];
+    for (i, name) in n.iter_mut().enumerate() {
+        name[0] = seed + i as u16;
+    }
+    n
+}
+
+fn textures(generation: u32) -> Textures {
+    Textures {
+        generation,
+        format: 87,
+        adapter_luid: LUID,
+        names: names(generation as u16),
+    }
+}
+
+fn frame(generation: u32, number: u64) -> Frame {
+    Frame {
+        generation,
+        slot: (number % 3) as u32,
+        number,
+        qpc: number * 10,
+    }
+}
+
+fn woken(d: &Driver<Fake>) -> Vec<HandleId> {
+    std::mem::take(&mut *d.idd().woken.lock().unwrap())
+}
+
+fn next(d: &Driver<Fake>, h: HandleId) -> Option<Event> {
+    match d.take_event(h) {
+        Taken::Event(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// Every event `h` has now, through calls that find one at once.
+fn drain(d: &Driver<Fake>, h: HandleId) -> Vec<Event> {
+    let mut out = Vec::new();
+    while let Ok(Some(e)) = d.wait_event(h) {
+        out.push(e);
+    }
+    // The last call waits: take it back.
+    d.wait_cancelled(h);
+    out
+}
+
+#[test]
+fn wait_event_waits_and_counts() {
+    let d = driver();
+    assert_eq!(d.wait_event(HandleId(0xC)), Err(Status::InvalidDeviceState));
+    for _ in 0..WAIT_EVENT_MAX_PENDING {
+        assert_eq!(d.wait_event(A), Ok(None));
+    }
+    assert_eq!(d.wait_event(A), Err(Status::QuotaExceeded));
+    // Each handle counts its own.
+    assert_eq!(d.wait_event(B), Ok(None));
+    d.wait_cancelled(A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    assert_eq!(d.take_event(A), Taken::Nothing);
+    d.cleanup(A);
+    assert_eq!(d.take_event(A), Taken::Closed);
+}
+
+#[test]
+fn textures_then_frames() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+    // A call waits; the event wakes it.
+    assert_eq!(d.wait_event(A), Ok(None));
+    d.post_textures(id, textures(1));
+    assert_eq!(woken(&d), [A]);
+    assert!(matches!(
+        next(&d, A),
+        Some(Event::Textures { monitor, generation: 1, format: 87, .. }) if monitor == id
+    ));
+    // No call waits now: an event is kept, and no wake.
+    d.post_frame(id, frame(1, 1));
+    assert!(woken(&d).is_empty());
+    assert_eq!(
+        d.wait_event(A),
+        Ok(Some(Event::Frame {
+            monitor: id,
+            generation: 1,
+            slot: 1,
+            number: 1,
+            qpc: 10
+        }))
+    );
+    // A frame of an older set is dropped.
+    assert_eq!(d.textures_begin(id), Some((2, ME.user)));
+    d.post_frame(id, frame(1, 2));
+    d.post_textures(id, textures(1));
+    assert!(drain(&d, A).is_empty());
+    // A gone monitor gets no generation.
+    assert_eq!(d.textures_begin(999), None);
+}
+
+#[test]
+fn events_merge_and_take_turns() {
+    let d = driver();
+    let m1 = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let m2 = d.add(A, Some(&ME), &add(2)).unwrap().monitor;
+    for m in [m1, m2] {
+        d.textures_begin(m);
+        d.post_textures(m, textures(1));
+    }
+    for n in 1..=5 {
+        d.post_frame(m1, frame(1, n));
+        d.post_frame(m2, frame(1, n));
+        d.post_cursor(m1, n as i32, 0, true, None);
+    }
+    let got = drain(&d, A);
+    let kinds: Vec<_> = got.iter().map(|e| (e.kind(), e.monitor())).collect();
+    use prostir_driver_interface::display::{EVENT_CURSOR, EVENT_FRAME, EVENT_TEXTURES};
+    assert_eq!(
+        kinds,
+        [
+            (EVENT_TEXTURES, m1),
+            (EVENT_TEXTURES, m2),
+            (EVENT_CURSOR, m1),
+            // The next turn is the monitor after the last one served.
+            (EVENT_FRAME, m2),
+            (EVENT_FRAME, m1),
+        ]
+    );
+    // Only the newest frame and cursor.
+    assert!(matches!(got[2], Event::Cursor { x: 5, .. }));
+    assert!(matches!(got[3], Event::Frame { number: 5, .. }));
+    assert!(matches!(got[4], Event::Frame { number: 5, .. }));
+    // A new set drops the undelivered frame.
+    d.post_frame(m1, frame(1, 6));
+    d.textures_begin(m1);
+    d.post_textures(m1, textures(2));
+    d.post_textures(m1, textures(2));
+    let got = drain(&d, A);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0], Event::Textures { generation: 2, .. }));
+}
+
+#[test]
+fn events_of_a_monitor_wait_for_its_add() {
+    let d = driver();
+    // Windows gives the monitor a swap chain while ADD makes it.
+    *lock(&d.between_add) = Some(|d, id| {
+        assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+        d.post_textures(id, textures(1));
+    });
+    assert_eq!(d.wait_event(A), Ok(None));
+    // `between_add` runs before the second lock; the post above is held until ADD
+    // answers.
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    *lock(&d.between_add) = None;
+    assert_eq!(woken(&d), [A]);
+    assert!(matches!(next(&d, A), Some(Event::Textures { monitor, .. }) if monitor == id));
+}
+
+#[test]
+fn remove_drops_undelivered_events() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    d.textures_begin(id);
+    d.post_textures(id, textures(1));
+    d.remove(A, &RemoveRequest { monitor: id }).unwrap();
+    assert!(drain(&d, A).is_empty());
+    // Events after the removal find no monitor.
+    d.post_frame(id, frame(1, 1));
+    assert!(drain(&d, A).is_empty());
+}
+
+#[test]
+fn a_restart_sends_arrived_or_gone() {
+    let d = driver();
+    let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let b = d.add(B, Some(&ME), &add(2)).unwrap().monitor;
+    d.textures_begin(a);
+    d.post_textures(a, textures(1));
+    assert!(d.adapter_stopped());
+    assert_eq!(d.wait_event(B), Ok(None));
+    d.adapter_started(2);
+    assert!(matches!(next(&d, B), Some(Event::Arrived { monitor, .. }) if monitor == b));
+    let got = drain(&d, A);
+    assert!(
+        matches!(got.as_slice(), [
+            Event::Arrived { monitor, adapter_luid: LUID, target_id },
+            Event::Textures { generation: 1, .. },
+        ] if *monitor == a && *target_id == 0x100 + a),
+        "{got:?}"
+    );
+    // Now a restart in which both fail.
+    assert!(d.adapter_stopped());
+    *d.idd().refuse.lock().unwrap() = true;
+    d.adapter_started(3);
+    assert!(woken(&d).contains(&B));
+    assert_eq!(
+        next(&d, B),
+        Some(Event::Gone {
+            monitor: b,
+            reason: GONE_FAILED
+        })
+    );
+    // Nothing comes after `Gone`.
+    d.post_frame(b, frame(1, 1));
+    assert!(drain(&d, B).is_empty());
+    let got = drain(&d, A);
+    assert_eq!(
+        got,
+        [Event::Gone {
+            monitor: a,
+            reason: GONE_FAILED
+        }]
+    );
+}
+
+#[test]
+fn an_update_that_fails_twice_sends_gone() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    *d.idd().refuse.lock().unwrap() = true;
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 2000,
+        height: 1000,
+        refresh_mhz: 60_000,
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    assert_eq!(
+        drain(&d, A),
+        [Event::Gone {
+            monitor: id,
+            reason: GONE_FAILED
+        }]
+    );
+}
+
+#[test]
+fn the_session_gate_stops_events_and_removes_monitors() {
+    let d = driver();
+    let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let b = d.add(B, Some(&ME), &add(2)).unwrap().monitor;
+    d.textures_begin(a);
+    calls(&d);
+    // Another user's session is on the console now.
+    *d.idd().console.lock().unwrap() = Some(2);
+    d.post_textures(a, textures(1));
+    d.post_cursor(a, 1, 1, true, None);
+    assert_eq!(*d.idd().left.lock().unwrap(), 2);
+    assert!(drain(&d, A).is_empty());
+    assert_eq!(d.wait_event(A), Ok(None));
+    d.sweep_sessions();
+    let mut departed = calls(&d);
+    departed.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(departed, [Call::Depart(1000 + a), Call::Depart(1000 + b)]);
+    assert_eq!(woken(&d), [A]);
+    assert_eq!(
+        next(&d, A),
+        Some(Event::Gone {
+            monitor: a,
+            reason: GONE_SESSION
+        })
+    );
+    assert_eq!(
+        drain(&d, B),
+        [Event::Gone {
+            monitor: b,
+            reason: GONE_SESSION
+        }]
+    );
+    // Its session back on the console, the handle adds again.
+    *d.idd().console.lock().unwrap() = Some(1);
+    assert!(d.add(A, Some(&ME), &add(1)).is_ok());
+    // A sweep with the session on the console removes nothing.
+    calls(&d);
+    d.sweep_sessions();
+    assert!(calls(&d).is_empty());
+}
+
+/// Fills `h`'s event space with undelivered `Gone` events: 16 monitors fail at each
+/// of two adapter restarts, and the program reads nothing.
+fn fill_with_gones(d: &Driver<Fake>, h: HandleId) {
+    let mut gone = 0;
+    for round in 0..2u32 {
+        for serial in 0..16 {
+            d.add(h, Some(&ME), &add(round * 100 + serial)).unwrap();
+        }
+        assert!(d.adapter_stopped());
+        *d.idd().refuse.lock().unwrap() = true;
+        d.adapter_started(round + 2);
+        *d.idd().refuse.lock().unwrap() = false;
+        gone += 16;
+        assert_eq!(count(d), 0);
+    }
+    assert_eq!(gone, EVENT_PLACES);
+}
+
+#[test]
+fn undelivered_gones_fill_the_event_space() {
+    let d = driver();
+    fill_with_gones(&d, A);
+    // Its own status from minor 1, not the monitor count's.
+    assert_eq!(d.add(A, Some(&ME), &add(500)), Err(Status::Retry));
+    // Another handle is not held up.
+    assert!(d.add(B, Some(&ME), &add(500)).is_ok());
+    // One `Gone` read frees one place.
+    assert!(matches!(d.wait_event(A), Ok(Some(Event::Gone { .. }))));
+    assert!(d.add(A, Some(&ME), &add(501)).is_ok());
+}
+
+#[test]
+fn a_handle_of_minor_0_gets_the_1_0_answer_for_a_full_event_space() {
+    let d = Driver::new(Fake::default(), 0);
+    *d.idd().console.lock().unwrap() = Some(1);
+    d.adapter_started(1);
+    let v10 = VersionRequest {
+        interface_major: INTERFACE_MAJOR,
+        interface_minor: 0,
+    };
+    d.version(A, true, &v10, Some(ME)).unwrap();
+    fill_with_gones(&d, A);
+    assert_eq!(d.add(A, Some(&ME), &add(500)), Err(Status::QuotaExceeded));
+}
+
+fn shape(width: u32, height: u32, fill: u8) -> (Vec<u8>, NewShape<'static>) {
+    let pixels = vec![fill; (width * height * 4) as usize];
+    let leaked: &'static [u8] = Box::leak(pixels.clone().into_boxed_slice());
+    (
+        pixels,
+        NewShape {
+            kind: prostir_driver_interface::display::CURSOR_ALPHA,
+            width,
+            height,
+            pitch: width * 4,
+            x_hot: 1,
+            y_hot: 2,
+            pixels: leaked,
+        },
+    )
+}
+
+#[test]
+fn cursor_shapes() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let (pixels, new) = shape(32, 32, 7);
+    d.post_cursor(id, -3, 4, true, Some(&new));
+    assert_eq!(
+        drain(&d, A),
+        [Event::Cursor {
+            monitor: id,
+            x: -3,
+            y: 4,
+            visible: true,
+            shape_id: 1
+        }]
+    );
+    let mut out = vec![0u8; CURSOR_SHAPE_BUFFER];
+    let request = CursorShapeRequest { monitor: id, id: 1 };
+    let n = d.cursor_shape(A, &request, &mut out).unwrap();
+    assert_eq!(n, 32 + pixels.len());
+    let (reply, _) =
+        prostir_driver_interface::display::CursorShapeReply::decode(&out[..32]).unwrap();
+    assert_eq!(
+        (
+            reply.id,
+            reply.width,
+            reply.height,
+            reply.pitch,
+            reply.x_hot,
+            reply.y_hot
+        ),
+        (1, 32, 32, 128, 1, 2)
+    );
+    assert_eq!(&out[32..n], pixels.as_slice());
+    // A move keeps the shape id.
+    d.post_cursor(id, 0, 0, false, None);
+    assert!(matches!(
+        drain(&d, A).as_slice(),
+        [Event::Cursor {
+            shape_id: 1,
+            visible: false,
+            ..
+        }]
+    ));
+    // Refusals.
+    assert_eq!(
+        d.cursor_shape(A, &request, &mut out[..CURSOR_SHAPE_BUFFER - 1]),
+        Err(Status::BufferTooSmall)
+    );
+    assert_eq!(
+        d.cursor_shape(A, &CursorShapeRequest { monitor: id, id: 2 }, &mut out),
+        Err(Status::NotFound)
+    );
+    assert_eq!(d.cursor_shape(B, &request, &mut out), Err(Status::NotFound));
+    assert_eq!(
+        d.cursor_shape(HandleId(0xC), &request, &mut out),
+        Err(Status::InvalidDeviceState)
+    );
+    // An output buffer longer than any reply needs is refused.
+    let mut long = vec![0u8; CURSOR_SHAPE_OUTPUT_MAX + 1];
+    assert_eq!(
+        d.cursor_shape(A, &request, &mut long),
+        Err(Status::InvalidParameter)
+    );
+    assert!(
+        d.cursor_shape(A, &request, &mut long[..CURSOR_SHAPE_OUTPUT_MAX])
+            .is_ok()
+    );
+    // A shape larger than 256 by 256 is not kept, and the old one is not drawn: the
+    // cursor is hidden, with no shape, until a shape that fits comes.
+    let (_, big) = shape(257, 4, 1);
+    d.post_cursor(id, 0, 0, true, Some(&big));
+    assert!(matches!(
+        drain(&d, A).as_slice(),
+        [Event::Cursor {
+            shape_id: 0,
+            visible: false,
+            ..
+        }]
+    ));
+    assert_eq!(d.cursor_shape(A, &request, &mut out), Err(Status::NotFound));
+    d.post_cursor(id, 5, 5, true, None);
+    assert!(matches!(
+        drain(&d, A).as_slice(),
+        [Event::Cursor {
+            shape_id: 0,
+            visible: false,
+            ..
+        }]
+    ));
+    // A new shape gets a new id; the old one is no longer found.
+    let (_, other) = shape(256, 256, 9);
+    d.post_cursor(id, 0, 0, true, Some(&other));
+    assert!(matches!(
+        drain(&d, A).as_slice(),
+        [Event::Cursor { shape_id: 2, .. }]
+    ));
+    assert_eq!(d.cursor_shape(A, &request, &mut out), Err(Status::NotFound));
+    let n = d
+        .cursor_shape(A, &CursorShapeRequest { monitor: id, id: 2 }, &mut out)
+        .unwrap();
+    assert_eq!(n, CURSOR_SHAPE_BUFFER);
+}
+
+#[test]
+fn shape_sizes_are_checked() {
+    let mut s = Shape::default();
+    let (_, ok) = shape(4, 4, 1);
+    for bad in [
+        NewShape { width: 0, ..ok },
+        NewShape { height: 0, ..ok },
+        NewShape { pitch: 15, ..ok },
+        NewShape { pitch: 32, ..ok },
+        NewShape {
+            pitch: u32::MAX,
+            ..ok
+        },
+    ] {
+        assert_eq!(s.set(&bad), 0, "{bad:?}");
+    }
+    assert_eq!(s.set(&ok), 1);
+    assert_eq!(s.id(), 1);
+    // A refused shape drops the current one; ids are not reused.
+    assert_eq!(s.set(&NewShape { width: 0, ..ok }), 0);
+    assert_eq!(s.id(), 0);
+    let mut out = vec![0u8; CURSOR_SHAPE_BUFFER];
+    assert_eq!(s.write(1, &mut out), Err(Status::NotFound));
+    assert_eq!(s.set(&ok), 2);
+}
+
+#[test]
+fn the_ring_takes_free_textures_first_then_the_oldest() {
+    let mut ring = Ring::default();
+    let keys = |r: &Ring| {
+        r.tries()
+            .iter()
+            .map(|t| (t.slot, t.key))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&ring), [(0, 0), (1, 0), (2, 0)]);
+    ring.wrote(0, 1);
+    ring.wrote(1, 2);
+    ring.wrote(2, 3);
+    assert_eq!(
+        keys(&ring),
+        [(0, 0), (1, 0), (2, 0), (0, 1), (1, 2), (2, 3)]
+    );
+    ring.wrote(0, 4);
+    assert_eq!(
+        keys(&ring),
+        [(0, 0), (1, 0), (2, 0), (1, 2), (2, 3), (0, 4)]
+    );
+    // Out of range is ignored.
+    ring.wrote(3, 9);
+    assert_eq!(keys(&ring).len(), 6);
+}
+
+#[test]
+fn no_frame_is_written_after_the_session_gate_closes() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    assert!(d.may_copy(id));
+    assert_eq!(d.textures_begin(id), Some((1, ME.user)));
+    // Another session is on the console: the frame thread writes no frame and makes
+    // no textures, even before the sweep removes the monitor.
+    *d.idd().console.lock().unwrap() = Some(2);
+    assert!(!d.may_copy(id));
+    assert_eq!(d.textures_begin(id), None);
+    assert_eq!(*d.idd().left.lock().unwrap(), 2);
+    // No console session at all: the same.
+    *d.idd().console.lock().unwrap() = None;
+    assert!(!d.may_copy(id));
+    d.sweep_sessions();
+    // The monitor is gone: nothing to write, and no new sweep asked for.
+    *d.idd().console.lock().unwrap() = Some(1);
+    assert!(!d.may_copy(id));
+    assert_eq!(*d.idd().left.lock().unwrap(), 3);
+    assert!(!d.may_copy(999));
+}
+
+/// What runs while a call is outside the fake queue.
+type Between<'a> = Option<Box<dyn FnOnce(&Queue<'a>) + 'a>>;
+
+/// A fake queue of waiting calls, for one handle. `between` runs while a call is
+/// outside the queue on its way back, as another thread would.
+#[derive(Default)]
+struct Queue<'a> {
+    calls: std::cell::RefCell<Vec<u32>>,
+    finished: std::cell::RefCell<Vec<(u32, Option<Event>)>>,
+    between: std::cell::RefCell<Between<'a>>,
+    refuse: std::cell::Cell<bool>,
+}
+
+impl Waiting for Queue<'_> {
+    type Call = u32;
+
+    fn retrieve(&self, _: HandleId) -> Option<u32> {
+        self.calls.borrow_mut().pop()
+    }
+
+    fn requeue(&self, call: u32) -> Result<(), u32> {
+        let between = self.between.borrow_mut().take();
+        if let Some(between) = between {
+            between(self);
+        }
+        if self.refuse.get() {
+            return Err(call);
+        }
+        self.calls.borrow_mut().push(call);
+        Ok(())
+    }
+
+    fn finish(&self, call: u32, event: Option<&Event>) {
+        self.finished.borrow_mut().push((call, event.copied()));
+    }
+}
+
+#[test]
+fn an_event_posted_while_a_call_is_out_of_the_queue_is_delivered() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    drain(&d, A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    let q = Queue::default();
+    q.calls.borrow_mut().push(1);
+    // While the call is out, an event comes and its wake finds no call.
+    *q.between.borrow_mut() = Some(Box::new(|q: &Queue<'_>| {
+        d.post_cursor(id, 1, 2, true, None);
+        d.deliver(q, A);
+        assert!(q.finished.borrow().is_empty());
+    }));
+    d.deliver(&q, A);
+    assert_eq!(
+        *q.finished.borrow(),
+        [(
+            1,
+            Some(Event::Cursor {
+                monitor: id,
+                x: 1,
+                y: 2,
+                visible: false,
+                shape_id: 0
+            })
+        )]
+    );
+    assert!(q.calls.borrow().is_empty());
+    // With no event, the call goes back and waits.
+    assert_eq!(d.wait_event(A), Ok(None));
+    q.calls.borrow_mut().push(2);
+    d.deliver(&q, A);
+    assert_eq!(*q.calls.borrow(), [2]);
+    assert_eq!(q.finished.borrow().len(), 1);
+}
+
+#[test]
+fn a_handle_closed_while_a_call_is_out_of_the_queue_cancels_it() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    drain(&d, A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    let q = Queue::default();
+    q.calls.borrow_mut().push(1);
+    // The handle's cleanup runs while the call is out: it cancels no call.
+    *q.between.borrow_mut() = Some(Box::new(|_: &Queue<'_>| d.cleanup(A)));
+    d.deliver(&q, A);
+    assert_eq!(*q.finished.borrow(), [(1, None)]);
+    assert!(q.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_call_the_queue_does_not_take_back_is_cancelled() {
+    let d = driver();
+    d.add(A, Some(&ME), &add(1)).unwrap();
+    drain(&d, A);
+    assert_eq!(d.wait_event(A), Ok(None));
+    let q = Queue::default();
+    q.calls.borrow_mut().push(1);
+    q.refuse.set(true);
+    d.deliver(&q, A);
+    assert_eq!(*q.finished.borrow(), [(1, None)]);
+    // It no longer counts as pending.
+    for _ in 0..WAIT_EVENT_MAX_PENDING {
+        assert_eq!(d.wait_event(A), Ok(None));
+    }
+    assert_eq!(d.wait_event(A), Err(Status::QuotaExceeded));
 }

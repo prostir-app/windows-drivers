@@ -12,7 +12,7 @@ use prostir_display_core::{HandleId, MAX_MONITORS, listed_timings};
 use wdk_sys::{
     FILE_WRITE_DATA, GENERIC_ALL, GENERIC_WRITE, NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER,
     STATUS_SUCCESS, WDF_POWER_DEVICE_STATE, WDF_REQUEST_PARAMETERS, WDFDEVICE, WDFFILEOBJECT,
-    WDFREQUEST, call_unsafe_wdf_function_binding,
+    WDFREQUEST, WDFWORKITEM, call_unsafe_wdf_function_binding,
 };
 
 use crate::device::{self, ADAPTER_CONTEXT, Adapter, FILE_CONTEXT, monitor_mode, target_mode};
@@ -249,7 +249,7 @@ pub(crate) extern "C" fn monitor_assign_swap_chain(
     };
     // SAFETY: a callback of the live monitor.
     match unsafe { device::monitor(monitor) } {
-        Some(state) => state.assign(args),
+        Some(state) => state.assign(monitor, args),
         // Not one of ours: refusing it would end the driver host, so the swap chain
         // is deleted and Windows makes a new one.
         None => {
@@ -260,8 +260,8 @@ pub(crate) extern "C" fn monitor_assign_swap_chain(
     STATUS_SUCCESS
 }
 
-/// Windows took a monitor's swap chain back: its thread stops. TODO(#4): the textures
-/// stay until the next swap chain.
+/// Windows took a monitor's swap chain back: its thread stops, and its textures go
+/// with it (the program keeps those it opened).
 pub(crate) extern "C" fn monitor_unassign_swap_chain(monitor: IDDCX_MONITOR) -> NTSTATUS {
     // SAFETY: a callback of the live monitor.
     if let Some(state) = unsafe { device::monitor(monitor) } {
@@ -278,8 +278,20 @@ pub(crate) extern "C" fn file_cleanup(file: WDFFILEOBJECT) {
     // SAFETY: the file object's device lives at least as long as this callback.
     if let Some(driver) = unsafe { device::driver(device) } {
         driver.cleanup(HandleId(file as usize));
+        crate::ioctl::cancel_waiting(driver.idd().waiting(), file);
     }
-    // TODO(#4): cancel its pending `WAIT_EVENT` calls.
+}
+
+/// The work item that removes the monitors of handles whose session left the console
+/// (`Idd::session_left`): on a WDF thread, since a frame thread cannot depart its own
+/// monitor.
+pub(crate) extern "C" fn sweep_sessions(work: WDFWORKITEM) {
+    // SAFETY: a callback of the live work item, whose parent is the device.
+    let device = unsafe { call_unsafe_wdf_function_binding!(WdfWorkItemGetParentObject, work) };
+    // SAFETY: WDF flushes the work item before it destroys its parent, the device.
+    if let Some(driver) = unsafe { device::driver(device.cast()) } {
+        driver.sweep_sessions();
+    }
 }
 
 /// A handle to the control interface opens. It is marked if it was opened for writing:

@@ -1,14 +1,15 @@
 //! The control interface: calls from the Prostir program (`prostir-driver-interface`).
 
-use prostir_display_core::HandleId;
+use prostir_display_core::{HandleId, Waiting};
 use prostir_driver_interface::display::{
-    self as interface, AddReply, AddRequest, RemoveRequest, SetRenderAdapterRequest,
-    UpdateModeReply, UpdateModeRequest, VersionReply, VersionRequest,
+    self as interface, AddReply, AddRequest, CursorShapeRequest, Event, RemoveRequest,
+    SetRenderAdapterRequest, UpdateModeReply, UpdateModeRequest, VersionReply, VersionRequest,
 };
 use prostir_driver_interface::{Message, Status};
 use wdk_sys::{
-    NT_SUCCESS, NTSTATUS, PVOID, STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_IMPLEMENTED,
-    STATUS_SUCCESS, ULONG, ULONG_PTR, WDFDEVICE, WDFREQUEST, call_unsafe_wdf_function_binding,
+    NT_SUCCESS, NTSTATUS, PVOID, STATUS_CANCELLED, STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS,
+    ULONG, ULONG_PTR, WDFDEVICE, WDFFILEOBJECT, WDFQUEUE, WDFREQUEST,
+    call_unsafe_wdf_function_binding,
 };
 
 use crate::caller::caller;
@@ -29,27 +30,35 @@ const _: () = {
     assert!(Status::DeviceNotReady.ntstatus() == wdk_sys::STATUS_DEVICE_NOT_READY);
     assert!(Status::Cancelled.ntstatus() == wdk_sys::STATUS_CANCELLED);
     assert!(Status::Unsuccessful.ntstatus() == wdk_sys::STATUS_UNSUCCESSFUL);
+    assert!(Status::Retry.ntstatus() == wdk_sys::STATUS_RETRY);
 };
 
 /// A call on the device interface. IddCx owns the device's queue and passes the calls
-/// on here; each is completed before this returns (`WAIT_EVENT`, which stays pending,
-/// comes with #4). `extern "C"` like every callback (see `callbacks.rs`).
+/// on here; each is completed before this returns, except a `WAIT_EVENT` with no event
+/// yet, which waits in the driver's own queue. `extern "C"` like every callback (see
+/// `callbacks.rs`).
 pub(crate) extern "C" fn device_io_control(
     device: WDFDEVICE,
     request: WDFREQUEST,
-    _output_length: usize,
+    output_length: usize,
     input_length: usize,
     code: ULONG,
 ) {
     // SAFETY: a callback of the live device.
     let (status, written) = match unsafe { device::driver(device) } {
-        Some(driver) => match dispatch(driver, request, input_length, code) {
-            Ok(written) => (STATUS_SUCCESS, written),
+        Some(driver) => match dispatch(driver, request, input_length, output_length, code) {
+            Ok(Some(written)) => (STATUS_SUCCESS, written),
+            Ok(None) => return,
             Err(status) => (status, 0),
         },
         None => (Status::DeviceNotReady.ntstatus(), 0),
     };
-    // SAFETY: `request` is the one WDF gave this call, completed exactly once here.
+    complete(request, status, written);
+}
+
+/// Completes a request, once.
+fn complete(request: WDFREQUEST, status: NTSTATUS, written: usize) {
+    // SAFETY: the caller passes a request it owns and completes it only here.
     unsafe {
         call_unsafe_wdf_function_binding!(
             WdfRequestCompleteWithInformation,
@@ -60,9 +69,151 @@ pub(crate) extern "C" fn device_io_control(
     }
 }
 
-/// Runs one call; the bytes written into the output buffer, or the status it fails
-/// with.
+/// Runs one call; the bytes written into the output buffer, `None` for a call that
+/// waits, or the status it fails with. `output_length` is the output buffer's length,
+/// as WDF gives it.
 fn dispatch(
+    driver: &ProstirDriver,
+    request: WDFREQUEST,
+    input_length: usize,
+    output_length: usize,
+    code: ULONG,
+) -> Result<Option<usize>, NTSTATUS> {
+    match code {
+        interface::IOCTL_WAIT_EVENT => {
+            // A waiting call's buffer is held in the driver host until it completes.
+            if output_length > interface::WAIT_EVENT_OUTPUT_MAX {
+                return Err(Status::InvalidParameter.ntstatus());
+            }
+            wait_event(driver, request)
+        }
+        interface::IOCTL_CURSOR_SHAPE => {
+            let asked = read::<CursorShapeRequest>(request)?;
+            let handle = handle(request)?;
+            let out = output(request)?;
+            driver
+                .cursor_shape(handle, &asked, out)
+                .map(Some)
+                .map_err(|s| s.ntstatus())
+        }
+        _ => call(driver, request, input_length, code).map(Some),
+    }
+}
+
+/// `WAIT_EVENT`: completed at once with an event, or put to wait in the driver's queue
+/// until [`deliver`] completes it.
+fn wait_event(driver: &ProstirDriver, request: WDFREQUEST) -> Result<Option<usize>, NTSTATUS> {
+    room::<Event>(request)?;
+    let handle = handle(request)?;
+    if let Some(event) = driver.wait_event(handle).map_err(|s| s.ntstatus())? {
+        return write(request, &event).map(Some);
+    }
+    let queue = driver.idd().waiting();
+    // SAFETY: a request IddCx's queue gave this call, not completed; the queue is the
+    // driver's, of the same device.
+    let status =
+        unsafe { call_unsafe_wdf_function_binding!(WdfRequestForwardToIoQueue, request, queue) };
+    if !NT_SUCCESS(status) {
+        driver.wait_cancelled(handle);
+        return Err(status);
+    }
+    // An event posted before the call waited found no call to complete.
+    deliver(driver, queue, handle);
+    Ok(None)
+}
+
+/// Completes `handle`'s waiting `WAIT_EVENT` calls while it has events
+/// ([`prostir_display_core::Idd::wake`]); a call of a handle that closed is cancelled.
+pub fn deliver(driver: &ProstirDriver, queue: WDFQUEUE, handle: HandleId) {
+    if queue.is_null() {
+        return;
+    }
+    driver.deliver(&Queue(queue), handle);
+}
+
+/// The driver's manual queue of waiting `WAIT_EVENT` calls.
+struct Queue(WDFQUEUE);
+
+impl Waiting for Queue {
+    type Call = WDFREQUEST;
+
+    fn retrieve(&self, handle: HandleId) -> Option<WDFREQUEST> {
+        let file: WDFFILEOBJECT = handle.0 as WDFFILEOBJECT;
+        let mut request: WDFREQUEST = core::ptr::null_mut();
+        // SAFETY: the driver's manual queue; the file object is the handle's, compared
+        // with the waiting calls' and not used otherwise.
+        let status = unsafe {
+            call_unsafe_wdf_function_binding!(
+                WdfIoQueueRetrieveRequestByFileObject,
+                self.0,
+                file,
+                &mut request,
+            )
+        };
+        (NT_SUCCESS(status) && !request.is_null()).then_some(request)
+    }
+
+    fn requeue(&self, call: WDFREQUEST) -> Result<(), WDFREQUEST> {
+        // SAFETY: a request taken from the driver's manual queue by `retrieve`, given
+        // back to it.
+        let status = unsafe { call_unsafe_wdf_function_binding!(WdfRequestRequeue, call) };
+        if NT_SUCCESS(status) {
+            Ok(())
+        } else {
+            Err(call)
+        }
+    }
+
+    fn finish(&self, call: WDFREQUEST, event: Option<&Event>) {
+        match event {
+            Some(event) => match write(call, event) {
+                Ok(written) => complete(call, STATUS_SUCCESS, written),
+                Err(status) => complete(call, status, 0),
+            },
+            None => complete(call, STATUS_CANCELLED, 0),
+        }
+    }
+}
+
+/// `EvtIoCanceledOnQueue` of the queue of waiting calls: the program's handle closed,
+/// its process ended, or it cancelled the call.
+pub(crate) extern "C" fn wait_cancelled(queue: WDFQUEUE, request: WDFREQUEST) {
+    // SAFETY: a callback of the driver's live queue.
+    let device = unsafe { call_unsafe_wdf_function_binding!(WdfIoQueueGetDevice, queue) };
+    if let Ok(handle) = handle(request) {
+        // SAFETY: the queue's device lives through its callbacks.
+        if let Some(driver) = unsafe { device::driver(device) } {
+            driver.wait_cancelled(handle);
+        }
+    }
+    complete(request, STATUS_CANCELLED, 0);
+}
+
+/// Cancels the waiting `WAIT_EVENT` calls of a handle that is closing.
+pub fn cancel_waiting(queue: WDFQUEUE, file: WDFFILEOBJECT) {
+    if queue.is_null() {
+        return;
+    }
+    loop {
+        let mut request: WDFREQUEST = core::ptr::null_mut();
+        // SAFETY: the driver's manual queue and a live file object of its device.
+        let status = unsafe {
+            call_unsafe_wdf_function_binding!(
+                WdfIoQueueRetrieveRequestByFileObject,
+                queue,
+                file,
+                &mut request,
+            )
+        };
+        if !NT_SUCCESS(status) || request.is_null() {
+            return;
+        }
+        complete(request, STATUS_CANCELLED, 0);
+    }
+}
+
+/// The calls that complete at once; the bytes written.
+fn call(
     driver: &ProstirDriver,
     request: WDFREQUEST,
     input_length: usize,
@@ -104,8 +255,6 @@ fn dispatch(
                 .map_err(fail)?;
             Ok(0)
         }
-        // TODO(#4): events kept pending until there is one; cursor shapes.
-        interface::IOCTL_WAIT_EVENT | interface::IOCTL_CURSOR_SHAPE => Err(STATUS_NOT_IMPLEMENTED),
         _ => Err(STATUS_INVALID_DEVICE_REQUEST),
     }
 }
@@ -167,6 +316,28 @@ fn read<T: Message>(request: WDFREQUEST) -> Result<T, NTSTATUS> {
     T::decode(input(request)?)
         .map(|(value, _)| value)
         .map_err(|e| e.status().ntstatus())
+}
+
+/// The call's whole output buffer, of any length; an empty one if there is none.
+fn output<'a>(request: WDFREQUEST) -> Result<&'a mut [u8], NTSTATUS> {
+    let mut buffer: PVOID = core::ptr::null_mut();
+    let mut length: usize = 0;
+    // SAFETY: `request` is the one WDF gave this call, not completed yet.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfRequestRetrieveOutputBuffer,
+            request,
+            1,
+            &mut buffer,
+            &mut length,
+        )
+    };
+    if !NT_SUCCESS(status) || buffer.is_null() {
+        return Ok(&mut []);
+    }
+    // SAFETY: WDF gave `length` writable bytes at `buffer`, the request's until it
+    // completes; the slice is dropped before that, and the input was read before.
+    Ok(unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), length) })
 }
 
 /// Checks that the call's output buffer holds the answer's 1.0 size, without touching
