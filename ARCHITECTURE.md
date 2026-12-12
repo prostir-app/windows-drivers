@@ -303,7 +303,7 @@ ending its process, with CCD checked; `WAIT_EVENT` (its limit, calls sent from a
 that then ends, cancellation when the handle closes); a frame drawn on a monitor and
 read from the shared textures by name, and a held texture that gets no frame (seen on
 `windows-latest`, #4); a cursor move that arrives with its shape and brings no frame,
-only where a mouse is present: the runner has none, so Windows shows no cursor there. Still to add: end the driver host
+only where Windows shows a cursor: on the runner it shows none. Still to add: end the driver host
 and check that the interface returns; open from a low integrity process, an
 AppContainer, a restricted token and with a name after the interface's path
 (INTERFACE.md, section 11); ARM64.
@@ -438,7 +438,7 @@ depends on it is merged.
 9. The hardware cursor: when it may be set up, and what happens to a cursor larger than
    256 by 256. Seen on a real PC (#4): set up when the swap chain is assigned, it works;
    a cursor move gives a position and no frame, and the position plus the shape's hot
-   spot is where the cursor points. On the CI runner, which has no mouse, no cursor
+   spot is where the cursor points. On the CI runner Windows shows no cursor, and no cursor
    event comes. A larger cursor is not checked yet.
 10. The INF's security: whether the SDDL hinders IddCx or the display stack; whether
     UMDF applies `FILE_DEVICE_SECURE_OPEN` and lets `EvtDeviceFileCreate` refuse a

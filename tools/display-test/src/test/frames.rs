@@ -817,12 +817,19 @@ pub(super) fn frames_and_cursor(r: &mut Report, path: &str) -> Result<(), String
         }
     }
     let last = cursors.last().copied();
-    // SAFETY: no arguments.
-    let mouse = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
-    if !mouse && cursors.is_empty() {
-        // Without a mouse (a CI runner) Windows shows no cursor, so there is none to
-        // hand over.
-        info("cursor: no mouse on this PC, so Windows shows no cursor; not checked");
+    let mut shown = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..CURSORINFO::default()
+    };
+    // SAFETY: `shown` is a CURSORINFO with its size set, alive for the call.
+    let got = unsafe { GetCursorInfo(&mut shown) } != 0;
+    if cursors.is_empty() && !(got && shown.flags & CURSOR_SHOWING != 0) {
+        // Where Windows draws no cursor (as on a CI runner) there is none to hand
+        // over.
+        info(format_args!(
+            "cursor: Windows shows no cursor here (flags {:#x}); not checked",
+            shown.flags
+        ));
         drop(window);
         r.check("frames: remove", d.remove(id).is_ok(), "");
         return Ok(());

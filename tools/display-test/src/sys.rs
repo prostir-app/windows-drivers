@@ -322,10 +322,19 @@ unsafe extern "system" {
     pub fn SetClassLongPtrW(window: HWND, index: i32, value: isize) -> usize;
     pub fn SetProcessDpiAwarenessContext(context: isize) -> BOOL;
     pub fn LoadCursorW(instance: HANDLE, name: usize) -> HANDLE;
-    pub fn GetSystemMetrics(index: i32) -> i32;
+    pub fn GetCursorInfo(info: *mut CURSORINFO) -> BOOL;
 }
 
-pub const SM_MOUSEPRESENT: i32 = 19;
+#[repr(C)]
+#[derive(Default)]
+pub struct CURSORINFO {
+    pub cbSize: u32,
+    pub flags: u32,
+    pub hCursor: usize,
+    pub ptScreenPos: POINT,
+}
+
+pub const CURSOR_SHOWING: u32 = 1;
 
 #[link(name = "gdi32")]
 unsafe extern "system" {

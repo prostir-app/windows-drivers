@@ -87,7 +87,7 @@ close), frames and the cursor, and removes every monitor it made. It extends the
 (as Win+P's Extend does) to place a monitor that was made again. For frames it puts a
 window of one colour over a monitor, reads the colour back from the shared textures,
 holds one texture while the colour changes, and moves the mouse cursor over the
-monitor (on a PC with a mouse; without one Windows shows no cursor).
+monitor (where Windows shows a cursor; on a CI runner it shows none).
 
 ### Removing the driver from a test machine
 
