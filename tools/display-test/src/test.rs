@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use prostir_driver_interface::display::{
     ADD_HDR10, AddReply, AddRequest, INTERFACE_GUID, INTERFACE_MAJOR, INTERFACE_MINOR, IOCTL_ADD,
     IOCTL_REMOVE, IOCTL_UPDATE_MODE, IOCTL_VERSION, MAX_HANDLES, MAX_HANDLES_PER_USER, MonitorName,
-    RemoveRequest, UpdateModeRequest, VersionReply, VersionRequest,
+    RemoveRequest, UPDATE_IN_PLACE, UPDATE_MADE_AGAIN, UpdateModeReply, UpdateModeRequest,
+    VersionReply, VersionRequest,
 };
 use prostir_driver_interface::{Luid, Message, Status};
 
@@ -250,15 +251,24 @@ impl Device {
             .map_err(|_| u32::MAX)
     }
 
-    fn update(&self, monitor: u32, width: u32, height: u32, refresh_mhz: u32) -> Result<(), u32> {
+    fn update(
+        &self,
+        monitor: u32,
+        width: u32,
+        height: u32,
+        refresh_mhz: u32,
+    ) -> Result<UpdateModeReply, u32> {
         let request = UpdateModeRequest {
             monitor,
             width,
             height,
             refresh_mhz,
         };
-        self.call(IOCTL_UPDATE_MODE, &encode(&request), &mut [])
-            .map(drop)
+        let mut out = [0u8; 64];
+        let n = self.call(IOCTL_UPDATE_MODE, &encode(&request), &mut out)?;
+        UpdateModeReply::decode(&out[..n])
+            .map(|(r, _)| r)
+            .map_err(|_| u32::MAX)
     }
 
     fn remove(&self, monitor: u32) -> Result<(), u32> {
@@ -354,6 +364,9 @@ struct Target {
     available: bool,
     /// On the desktop: width, height, refresh rate in mHz, and the position.
     active: Option<(u32, u32, u32, i32, i32)>,
+    /// On the desktop: the target mode's width and height (Windows may scale the
+    /// desktop to it).
+    signal: Option<(u32, u32)>,
 }
 
 fn luid(l: Luid) -> LUID {
@@ -407,9 +420,129 @@ fn target(adapter: Luid, id: u32) -> Option<Target> {
             let mhz = u64::from(v.Numerator) * 1000 / u64::from(v.Denominator.max(1));
             let (w, h, x, y) = source.source();
             t.active = Some((w, h, mhz as u32, x, y));
+            let size = target.targetMode.activeSize;
+            t.signal = Some((size.cx, size.cy));
         }
     }
     Some(t)
+}
+
+/// `UPDATE_MODE` of a monitor made at 1920x1080 at 60 Hz: a size it listed changes in
+/// place, another makes it again, and back.
+fn update_mode(r: &mut Report, a: &Device, first: &AddReply) {
+    let at = |reply: &UpdateModeReply| target(reply.adapter_luid, reply.target_id);
+    let before = target(first.adapter_luid, first.target_id);
+    let place_before = before.as_ref().and_then(|t| t.active).map(|a| (a.3, a.4));
+    let steps = [
+        ("a listed size, 1600x900", 1600, 900, UPDATE_IN_PLACE),
+        ("another size, 1500x1000", 1500, 1000, UPDATE_MADE_AGAIN),
+        (
+            "back to a listed size, 1920x1080",
+            1920,
+            1080,
+            UPDATE_IN_PLACE,
+        ),
+    ];
+    for (name, width, height, outcome) in steps {
+        let reply = a.update(first.monitor, width, height, 60_000);
+        let Ok(reply) = reply else {
+            r.check(&format!("update to {name}"), false, format!("{reply:?}"));
+            continue;
+        };
+        r.check(
+            &format!("update to {name}: the reply says {}", said(outcome)),
+            reply.outcome == outcome,
+            said(reply.outcome),
+        );
+        r.check(
+            &format!("update to {name}: the same target"),
+            (reply.adapter_luid, reply.target_id) == (first.adapter_luid, first.target_id),
+            format!("{reply:?}"),
+        );
+        let new_mode = || {
+            at(&reply)
+                .and_then(|t| t.active)
+                .is_some_and(|(w, h, ..)| (w, h) == (width, height))
+        };
+        let mut ok = settle(new_mode);
+        if !ok && reply.outcome == UPDATE_MADE_AGAIN {
+            // A monitor made again may come back off the desktop; the program then
+            // places it again, as here.
+            info(format!(
+                "update: placed again, was {}",
+                describe(&at(&reply))
+            ));
+            place();
+            ok = settle(new_mode);
+        }
+        let shown = at(&reply);
+        r.check(
+            &format!("update to {name}: on the desktop"),
+            ok,
+            describe(&shown),
+        );
+        if reply.outcome == UPDATE_IN_PLACE {
+            r.check(
+                &format!("update to {name}: the same place"),
+                shown.as_ref().and_then(|t| t.active).map(|a| (a.3, a.4)) == place_before,
+                format!("{} (was {place_before:?})", describe(&shown)),
+            );
+        }
+    }
+    // A listed size larger than the desktop: Windows may keep the desktop's size and
+    // scale it; the signal is the new size.
+    let reply = a.update(first.monitor, 2560, 1440, 60_000);
+    r.check(
+        "update to a larger listed size, 2560x1440: in place",
+        reply.is_ok_and(|x| x.outcome == UPDATE_IN_PLACE),
+        format!("{reply:?}"),
+    );
+    let signal = || {
+        target(first.adapter_luid, first.target_id).is_some_and(|t| t.signal == Some((2560, 1440)))
+    };
+    let ok = settle(signal);
+    r.check(
+        "update to 2560x1440: the signal",
+        ok,
+        describe(&target(first.adapter_luid, first.target_id)),
+    );
+    let back = a.update(first.monitor, 1920, 1080, 60_000);
+    r.check(
+        "update back to 1920x1080",
+        back.is_ok_and(|x| x.outcome == UPDATE_IN_PLACE),
+        format!("{back:?}"),
+    );
+    r.refused(
+        "update, output of 8 bytes",
+        a.call(
+            IOCTL_UPDATE_MODE,
+            &encode(&UpdateModeRequest {
+                monitor: first.monitor,
+                width: 1280,
+                height: 720,
+                refresh_mhz: 60_000,
+            }),
+            &mut [0; 8],
+        ),
+        Status::BufferTooSmall,
+    );
+    let shown = target(first.adapter_luid, first.target_id);
+    r.check(
+        "a refused update changes nothing",
+        shown
+            .as_ref()
+            .and_then(|t| t.active)
+            .is_some_and(|(w, h, ..)| (w, h) == (1920, 1080)),
+        describe(&shown),
+    );
+}
+
+fn said(outcome: u32) -> &'static str {
+    match outcome {
+        UPDATE_IN_PLACE => "in place",
+        UPDATE_MADE_AGAIN => "made again",
+        _ => "something else",
+    }
 }
 
 /// Waits until `f` holds, up to [`SETTLE`].
@@ -473,6 +606,9 @@ fn describe(t: &Option<Target>) -> String {
             match t.active {
                 Some((w, h, mhz, x, y)) => {
                     let _ = write!(s, ", on the desktop {w}x{h} at {mhz} mHz, at ({x}, {y})");
+                    if let Some((sw, sh)) = t.signal {
+                        let _ = write!(s, ", signal {sw}x{sh}");
+                    }
                 }
                 None => s.push_str(", not on the desktop"),
             }
@@ -662,33 +798,7 @@ fn all() -> Result<(), String> {
     );
 
     // UPDATE_MODE.
-    let updated = a.update(first.monitor, 2560, 1440, 60_000);
-    r.check(
-        "update to 2560x1440 at 60 Hz",
-        updated.is_ok(),
-        format!("{updated:?}"),
-    );
-    let new_mode = || {
-        target(first.adapter_luid, first.target_id)
-            .and_then(|t| t.active)
-            .is_some_and(|(w, h, ..)| (w, h) == (2560, 1440))
-    };
-    let mut ok = settle(new_mode);
-    if !ok {
-        // Windows may take the monitor off the desktop when its modes change; the
-        // program then places it again, as here.
-        let shown = target(first.adapter_luid, first.target_id);
-        info(format!("update: placed again, was {}", describe(&shown)));
-        place();
-        ok = settle(new_mode);
-    }
-    let shown = target(first.adapter_luid, first.target_id);
-    r.check("update: the new mode on the desktop", ok, describe(&shown));
-    r.check(
-        "update: the same target",
-        shown.as_ref().is_some_and(|t| t.available),
-        describe(&shown),
-    );
+    update_mode(r, &a, &first);
     r.refused(
         "update, 100x100",
         a.update(first.monitor, 100, 100, 60_000),

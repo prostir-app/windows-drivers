@@ -20,6 +20,7 @@ enum Call {
         mode: Mode,
     },
     Depart(u32),
+    Update(u32, Mode),
     Render(u32, Luid),
 }
 
@@ -32,6 +33,8 @@ struct Fake {
     refuse: Mutex<bool>,
     /// A mode `create_monitor` refuses.
     refuse_mode: Mutex<Option<Mode>>,
+    /// Refuses `update_mode`.
+    refuse_update: Mutex<bool>,
     /// When set, `create_monitor` says it started, then waits to be let go.
     pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
@@ -71,6 +74,14 @@ impl Idd for Fake {
 
     fn depart(&self, monitor: u32) {
         self.calls.lock().unwrap().push(Call::Depart(monitor));
+    }
+
+    fn update_mode(&self, monitor: u32, mode: Mode) -> Result<(), Status> {
+        self.calls.lock().unwrap().push(Call::Update(monitor, mode));
+        if *self.refuse_update.lock().unwrap() {
+            return Err(Status::Unsuccessful);
+        }
+        Ok(())
     }
 
     fn set_render_adapter(&self, adapter: u32, luid: Luid) -> Result<(), Status> {
@@ -537,7 +548,153 @@ fn a_handle_sees_only_its_own_monitors() {
 }
 
 #[test]
-fn update_mode_keeps_the_monitor() {
+fn every_monitor_lists_its_timing_first_and_a_short_list() {
+    let mode = Mode {
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+    };
+    let own = Timing::for_mode(mode).unwrap();
+    let timings = listed_timings(own);
+    assert_eq!(timings[0], own);
+    // `SIZES` without the monitor's own size, and well under the 176 that worked.
+    assert_eq!(timings.len(), SIZES.len());
+    assert!(timings.len() <= 64);
+    let mut sizes = SIZES.to_vec();
+    sizes.sort_unstable();
+    sizes.dedup();
+    assert_eq!(sizes.len(), SIZES.len(), "a size twice");
+    // Each at the same refresh rate, and the same timing a mode of that size gets.
+    for &(width, height) in &SIZES {
+        let other = Mode {
+            width,
+            height,
+            ..mode
+        };
+        assert_eq!(
+            listed_timing(own, width, height),
+            Some(Timing::for_mode(other).unwrap()),
+            "{other:?}"
+        );
+        assert!(is_listed(mode, other));
+    }
+    assert!(!is_listed(
+        mode,
+        Mode {
+            width: 2000,
+            ..mode
+        }
+    ));
+    assert!(!is_listed(
+        mode,
+        Mode {
+            refresh_mhz: 59_000,
+            ..mode
+        }
+    ));
+    assert!(is_listed(mode, mode));
+    // An odd size and refresh rate: the rate read back from the timing is close to the
+    // one asked for, so each size gets its timing at nearly that rate.
+    let mut worst = 0;
+    for (width, height, refresh_mhz) in [
+        (1234, 778, 23_976),
+        (1234, 778, 59_940),
+        (640, 480, 23_976),
+        (800, 600, 30_000),
+        (1234, 778, 90_000),
+        (3840, 2160, 143_856),
+        (1920, 1080, 240_000),
+    ] {
+        let odd = Mode {
+            width,
+            height,
+            refresh_mhz,
+        };
+        let own = Timing::for_mode(odd).unwrap();
+        let own_size_listed = usize::from(SIZES.contains(&(width, height)));
+        assert_eq!(
+            listed_timings(own).len(),
+            SIZES.len() + 1 - own_size_listed,
+            "{odd:?}"
+        );
+        for &(width, height) in SIZES.iter().filter(|&&s| s != (odd.width, odd.height)) {
+            let listed = listed_timing(own, width, height).unwrap();
+            let asked = Timing::for_mode(Mode {
+                width,
+                height,
+                refresh_mhz,
+            })
+            .unwrap();
+            assert_eq!(
+                Timing {
+                    clock_10khz: asked.clock_10khz,
+                    ..listed
+                },
+                asked,
+                "{odd:?}"
+            );
+            let off = refresh_mhz.abs_diff(super::refresh_mhz(&listed).unwrap());
+            worst = worst.max(off * 100_000 / refresh_mhz);
+        }
+    }
+    // In thousandths of a percent: at most 0.15 %, for 640x480 at 23.976 Hz, whose
+    // pixel clock has the fewest steps.
+    assert!(worst <= 150, "{worst}");
+}
+
+#[test]
+fn a_listed_size_changes_in_place() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(&d);
+    let mode = Mode {
+        width: 2560,
+        height: 1440,
+        refresh_mhz: 60_000,
+    };
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: mode.width,
+        height: mode.height,
+        refresh_mhz: mode.refresh_mhz,
+    };
+    let in_place = UpdateModeReply {
+        outcome: UPDATE_IN_PLACE,
+        adapter_luid: LUID,
+        target_id: 0x100 + id,
+    };
+    assert_eq!(d.update_mode(A, Some(&ME), &update), Ok(in_place));
+    assert_eq!(calls(&d), [Call::Update(1001, mode)]);
+    assert_eq!(lock(&d.table).entry(id).unwrap().mode, mode);
+    // And back: the monitor's own mode is listed too.
+    let back = UpdateModeRequest {
+        width: 1920,
+        height: 1080,
+        ..update
+    };
+    assert_eq!(d.update_mode(A, Some(&ME), &back), Ok(in_place));
+    assert_eq!(
+        calls(&d),
+        [Call::Update(
+            1001,
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000
+            }
+        )]
+    );
+    // Refused: the monitor keeps its mode.
+    *d.idd().refuse_update.lock().unwrap() = true;
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    assert_eq!(lock(&d.table).entry(id).unwrap().mode.width, 1920);
+}
+
+#[test]
+fn another_size_makes_the_monitor_again() {
     let d = driver();
     let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
     calls(&d);
@@ -552,7 +709,14 @@ fn update_mode_keeps_the_monitor() {
         height: mode.height,
         refresh_mhz: mode.refresh_mhz,
     };
-    d.update_mode(A, Some(&ME), &update).unwrap();
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Ok(UpdateModeReply {
+            outcome: UPDATE_MADE_AGAIN,
+            adapter_luid: LUID,
+            target_id: 0x100 + id,
+        })
+    );
     // It leaves and comes back with the new EDID, the same id, serial and connector.
     assert_eq!(
         calls(&d),
@@ -571,6 +735,17 @@ fn update_mode_keeps_the_monitor() {
     let e = t.entry(id).unwrap();
     assert_eq!((e.mode, e.serial, e.connector), (mode, 1, 1));
     drop(t);
+    // It now lists the sizes at 144 Hz: one of them changes in place.
+    let listed = UpdateModeRequest {
+        width: 1280,
+        height: 720,
+        ..update
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &listed).map(|r| r.outcome),
+        Ok(UPDATE_IN_PLACE)
+    );
+    assert!(matches!(calls(&d).as_slice(), [Call::Update(1001, _)]));
     // The same rules as ADD.
     let bad = UpdateModeRequest {
         width: 100,
@@ -591,13 +766,13 @@ fn a_refused_mode_leaves_the_old_one() {
     calls(&d);
     let update = UpdateModeRequest {
         monitor: id,
-        width: 2560,
-        height: 1440,
+        width: 2000,
+        height: 1000,
         refresh_mhz: 60_000,
     };
     *d.idd().refuse_mode.lock().unwrap() = Some(Mode {
-        width: 2560,
-        height: 1440,
+        width: 2000,
+        height: 1000,
         refresh_mhz: 60_000,
     });
     assert_eq!(
@@ -757,6 +932,13 @@ fn an_adapter_restart_makes_the_monitors_again() {
         );
     }
     d.update_mode(A, Some(&ME), &update).unwrap();
+    assert!(matches!(calls(&d).as_slice(), [Call::Update(2001, _)]));
+    let other = UpdateModeRequest {
+        width: 2000,
+        height: 1000,
+        ..update
+    };
+    d.update_mode(A, Some(&ME), &other).unwrap();
     assert!(matches!(
         calls(&d).as_slice(),
         [Call::Depart(2001), Call::Create { adapter: 2, .. }]
@@ -943,6 +1125,10 @@ fn update_mode_to_the_same_mode_does_nothing() {
         height: 1080,
         refresh_mhz: 60_000,
     };
-    assert_eq!(d.update_mode(A, Some(&ME), &same), Ok(()));
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &same)
+            .map(|r| (r.outcome, r.target_id)),
+        Ok((UPDATE_IN_PLACE, 0x100 + id))
+    );
     assert!(calls(&d).is_empty());
 }

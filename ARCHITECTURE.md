@@ -116,10 +116,12 @@ never panics (section 9).
 1. **ADD.** The dispatch validates the request (INTERFACE.md, section 5), checks the
    session gate and the limits, builds the EDID and picks a `ConnectorIndex`.
 2. **Create.** `IddCxMonitorCreate` with the EDID, the connector index and a container
-   id derived from the serial; the mode goes into the monitor's WDF context first.
+   id derived from the serial; the mode's timing goes into the monitor's WDF context
+   first.
 3. **Arrival.** `IddCxMonitorArrival` gives the display adapter's LUID and the target id.
-   During it Windows asks for the modes (`ParseMonitorDescription`,
-   `QueryTargetModes`). The table now holds the monitor and the call answers `AddReply`.
+   During it Windows asks for the modes: `ParseMonitorDescription` lists the EDID's own
+   mode and the other sizes (Listed modes, below), `QueryTargetModes` the current one.
+   The table now holds the monitor and the call answers `AddReply`.
 4. **Placed.** The program adds the monitor to the desktop through CCD. Windows commits
    the mode (`CommitModes`) and assigns a swap chain.
 5. **Active.** `AssignSwapChain` starts the frame thread, which makes the textures and
@@ -129,11 +131,14 @@ never panics (section 9).
    textures stay until the next set replaces them. A new swap chain brings a new
    generation.
 7. **Mode change.** `IddCxMonitorUpdateModes` changes only the target's modes, and
-   Windows does not use one outside the EDID's (O5). So `UPDATE_MODE` departs the
-   monitor and makes it again with the new EDID and the same id, serial,
-   `ConnectorIndex` and container id: the target id stays, and on a real PC Windows put
-   it back in its place at the new mode by itself. If Windows refuses the new mode, the
-   old one is made again and the call fails; if that fails too, the monitor is gone.
+   Windows uses only a mode the monitor listed when it arrived (O5). So `UPDATE_MODE`
+   to a listed size at the same refresh rate calls `IddCxMonitorUpdateModes` with that
+   size's listed timing: the mode changes in place, and the reply says
+   `UPDATE_IN_PLACE`. Any other mode departs the monitor and makes it again with the new
+   EDID and the same id, serial, `ConnectorIndex` and container id: the target id
+   stays, Windows may move its windows, and the reply says `UPDATE_MADE_AGAIN`. If
+   Windows refuses the new mode, the old one is made again and the call fails; if that
+   fails too, the monitor is gone (`Gone` with `GONE_FAILED`, #4).
 8. **REMOVE.** `REMOVE`, handle cleanup, the session gate or a failure calls
    `IddCxMonitorDeparture`; Windows unassigns the swap chain first. The id is dead.
 
@@ -154,6 +159,25 @@ never panics (section 9).
   goes into a DisplayID 1.3 extension block; the base block then keeps
   1920 x 1080 at 60 Hz for readers without DisplayID.
 - Golden tests pin the whole 128-byte and 256-byte EDIDs for a few modes, byte for byte.
+
+### Listed modes
+
+Windows takes a monitor's modes once, when it arrives, and changes a mode in place only
+to one of them (O5). So a monitor lists its own mode, preferred, and the sizes of
+`core::SIZES`, the one list in the code, at the same refresh rate: 43 sizes, so at most
+44 modes. IddCx failed `IddCxMonitorArrival` with about 200 modes on a real PC, and 176
+worked (O5), so the list stays well under that. It holds the common sizes of each shape
+a person picks for a second screen: 16:9 from 1280 x 720 to 5120 x 2880, 16:10 from
+1280 x 800 to 3840 x 2400, 4:3 and 5:4 from 640 x 480 to 2048 x 1536, 3:2 (1920 x 1280,
+2160 x 1440, 3000 x 2000), 21:9 and 32:9 ultrawides up to 7680 x 2160, three squares,
+and portrait 9:16 and 10:16. A size that has no timing at the refresh rate is left out.
+
+`ParseMonitorDescription` has only the EDID, so the list is made from the EDID's own
+timing (`core::listed_timings`): the refresh rate is read back from it, and each size
+gets the CVT-RB v2 timing at that rate. `UPDATE_MODE` takes the size's timing from the
+same function, so the mode it gives `IddCxMonitorUpdateModes` is always one Windows was
+given. The rate read back may differ from the one asked for by up to 0.15 % (640 x 480
+at 23.976 Hz), much less for usual modes.
 
 ### ConnectorIndex
 
@@ -365,10 +389,15 @@ depends on it is merged.
 4. Whether IddCx calls `EvtIddCxDeviceIoControl` in parallel, and whether it calls the
    mode callbacks from inside `IddCxMonitorArrival` on the same thread.
 5. Whether Windows takes a mode outside the EDID's list through
-   `IddCxMonitorUpdateModes` (prostir-app/prostir#470). Seen on a real PC (#3): no. The
-   call succeeds, Windows takes the monitor off the desktop, and `SetDisplayConfig`
-   with `SDC_TOPOLOGY_EXTEND` then fails with `ERROR_BAD_CONFIGURATION`. The driver
-   makes the monitor again instead (section 4).
+   `IddCxMonitorUpdateModes` (prostir-app/prostir#470). Seen on a real PC (#3): only a
+   mode the monitor listed in `ParseMonitorDescription` when it arrived; the EDID's
+   bytes and the mode's origin do not matter. A listed size changes in place, the same
+   target in the same place. Any other succeeds, but Windows takes the monitor off the
+   desktop, `SetDisplayConfig` with `SDC_TOPOLOGY_EXTEND` then fails with
+   `ERROR_BAD_CONFIGURATION`, Windows does not ask for the modes again, and
+   `SDC_FORCE_MODE_ENUMERATION` does not bring it back. A list of about 176 modes
+   worked, about 200 failed `IddCxMonitorArrival`, and 7171 crashed IddCx. So a monitor
+   lists a short set of sizes, and any other mode makes it again (section 4).
 6. UMDF's rule for restarting a crashed driver host (prostir-app/prostir#470).
 7. Sleep, hibernation and Modern Standby: whether the adapter restarts and the monitors
    must be made again (prostir-app/prostir#470).

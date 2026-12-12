@@ -3,7 +3,7 @@
 use prostir_display_core::HandleId;
 use prostir_driver_interface::display::{
     self as interface, AddReply, AddRequest, RemoveRequest, SetRenderAdapterRequest,
-    UpdateModeRequest, VersionReply, VersionRequest,
+    UpdateModeReply, UpdateModeRequest, VersionReply, VersionRequest,
 };
 use prostir_driver_interface::{Message, Status};
 use wdk_sys::{
@@ -83,11 +83,13 @@ fn dispatch(
         }
         interface::IOCTL_UPDATE_MODE => {
             let update = read::<UpdateModeRequest>(request)?;
+            // Before the mode changes: a call that fails changes nothing.
+            room::<UpdateModeReply>(request)?;
             let handle = handle(request)?;
-            driver
+            let reply = driver
                 .update_mode(handle, caller(request).as_ref(), &update)
                 .map_err(fail)?;
-            Ok(0)
+            write(request, &reply)
         }
         interface::IOCTL_REMOVE => {
             let remove = read::<RemoveRequest>(request)?;

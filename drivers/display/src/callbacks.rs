@@ -8,7 +8,7 @@
 //! callback may panic: each returns an `NTSTATUS`, except `file_cleanup`, which
 //! returns nothing.
 
-use prostir_display_core::{HandleId, MAX_MONITORS, Timing};
+use prostir_display_core::{HandleId, MAX_MONITORS, listed_timings};
 use wdk_sys::{
     FILE_WRITE_DATA, GENERIC_ALL, GENERIC_WRITE, NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER,
     STATUS_SUCCESS, WDF_POWER_DEVICE_STATE, WDF_REQUEST_PARAMETERS, WDFDEVICE, WDFFILEOBJECT,
@@ -154,17 +154,28 @@ pub(crate) extern "C" fn parse_monitor_description(
         // made the monitor with.
         unsafe { core::slice::from_raw_parts(description.pData.cast::<u8>(), length) }
     };
-    let Some(timing) = prostir_display_edid::preferred_timing(edid) else {
+    let Some(own) = prostir_display_edid::preferred_timing(edid) else {
         return STATUS_INVALID_PARAMETER;
     };
-    out.MonitorModeBufferOutputCount = 1;
+    // Its own timing first and preferred, then the other sizes, so that `UPDATE_MODE`
+    // to one of them changes the mode in place.
+    let timings = listed_timings(own);
+    let Ok(count) = u32::try_from(timings.len()) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    out.MonitorModeBufferOutputCount = count;
     out.PreferredMonitorModeIdx = 0;
-    // With no buffer, IddCx only asks how many there are.
-    if args.MonitorModeBufferInputCount == 0 || args.pMonitorModes.is_null() {
+    // With no buffer, or one too small, IddCx only asks how many there are.
+    if args.MonitorModeBufferInputCount < count || args.pMonitorModes.is_null() {
         return STATUS_SUCCESS;
     }
-    // SAFETY: IddCx gives room for `MonitorModeBufferInputCount` modes, at least one.
-    unsafe { args.pMonitorModes.write(monitor_mode(&timing)) };
+    for (i, timing) in timings.iter().enumerate() {
+        // SAFETY: IddCx gives room for `MonitorModeBufferInputCount` modes, at least
+        // `count` (above), and `i` is below `count`.
+        let slot = unsafe { args.pMonitorModes.add(i) };
+        // SAFETY: `slot` is in that room, and IddCx reads it only after the call.
+        unsafe { slot.write(monitor_mode(timing)) };
+    }
     STATUS_SUCCESS
 }
 
@@ -197,9 +208,7 @@ pub(crate) extern "C" fn monitor_query_target_modes(
     let Some(state) = (unsafe { device::monitor(monitor) }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Ok(timing) = Timing::for_mode(state.mode()) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    let timing = state.timing();
     out.TargetModeBufferOutputCount = 1;
     if args.TargetModeBufferInputCount == 0 || args.pTargetModes.is_null() {
         return STATUS_SUCCESS;

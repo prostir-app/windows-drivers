@@ -78,10 +78,11 @@ cargo run -p prostir-display-test -- all    # every check; ends with "N passed, 
 cargo run -p prostir-display-test -- list   # the interface, Prostir's monitors, the targets
 ```
 
-`all` checks `VERSION`, `ADD` with the mode and EDID name, bad requests, `UPDATE_MODE`,
-a 144 Hz mode, two handles, a killed process, handles opened for reading and the limit
-per user, the limit of 16 and `REMOVE`, and removes every monitor it made. It extends
-the desktop once (as Win+P's Extend does) to place a monitor after a mode change.
+`all` checks `VERSION`, `ADD` with the mode and EDID name, bad requests, `UPDATE_MODE`
+(a listed size in place, another made again, and back), a 144 Hz mode, two handles, a
+killed process, handles opened for reading and the limit per user, the limit of 16 and
+`REMOVE`, and removes every monitor it made. It extends the desktop (as Win+P's Extend
+does) to place a monitor that was made again.
 
 ### Removing the driver from a test machine
 

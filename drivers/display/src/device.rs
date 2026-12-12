@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use prostir_display_core::{Arrival, Driver, Idd, Mode, NewMonitor, Signal, Timing};
+use prostir_display_core::{Arrival, Driver, Idd, Mode, NewMonitor, Signal, Timing, listed_timing};
 use prostir_driver_interface::{Luid, Status};
 use wdk_sys::{
     DISPLAYCONFIG_2DREGION, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_SCANLINE_ORDERING,
@@ -22,10 +22,10 @@ use crate::context::ContextType;
 use crate::frames::Drain;
 use crate::iddcx::{
     _IDDSTRUCTENUM, IDARG_IN_ADAPTERSETRENDERADAPTER, IDARG_IN_MONITORCREATE,
-    IDARG_IN_SETSWAPCHAIN, IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE, IDDCX_ADAPTER,
-    IDDCX_MONITOR, IDDCX_MONITOR_DESCRIPTION, IDDCX_MONITOR_DESCRIPTION_TYPE, IDDCX_MONITOR_INFO,
-    IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_TARGET_MODE, call_iddcx, call_iddcx_void,
-    structure_size,
+    IDARG_IN_SETSWAPCHAIN, IDARG_IN_UPDATEMODES, IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE,
+    IDDCX_ADAPTER, IDDCX_MONITOR, IDDCX_MONITOR_DESCRIPTION, IDDCX_MONITOR_DESCRIPTION_TYPE,
+    IDDCX_MONITOR_INFO, IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_TARGET_MODE,
+    IDDCX_UPDATE_REASON, call_iddcx, call_iddcx_void, structure_size,
 };
 
 /// The WDF device's context: a `Box<Driver<Windows>>`.
@@ -104,8 +104,9 @@ pub unsafe fn adapter_driver<'a>(adapter: IDDCX_ADAPTER) -> Option<&'a ProstirDr
 
 /// What a monitor's WDF context holds.
 pub struct Monitor {
-    /// The one mode, for `EvtIddCxMonitorQueryTargetModes`. A new mode is a new monitor.
-    mode: Mode,
+    /// The timing it shows now, for `EvtIddCxMonitorQueryTargetModes`: one of the
+    /// timings it listed ([`prostir_display_core::listed_timings`]).
+    timing: Mutex<Timing>,
     /// The EDID that IddCx was given, kept as long as the monitor lives.
     edid: Box<[u8]>,
     /// The thread that drains the monitor's swap chain, while it has one.
@@ -113,9 +114,17 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// The current mode.
-    pub const fn mode(&self) -> Mode {
-        self.mode
+    /// The timing it shows now.
+    pub fn timing(&self) -> Timing {
+        *self.timing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows `timing` from now on; returns the one before.
+    fn set_timing(&self, timing: Timing) -> Timing {
+        core::mem::replace(
+            &mut *self.timing.lock().unwrap_or_else(PoisonError::into_inner),
+            timing,
+        )
     }
 
     /// Windows gave the monitor a swap chain: the old one's thread stops, a new one
@@ -250,8 +259,9 @@ impl Idd for Windows {
         adapter: Adapter,
         new: &NewMonitor<'_>,
     ) -> Result<Arrival<MonitorHandle>, Status> {
+        let timing = Timing::for_mode(new.mode).map_err(|_| Status::Unsuccessful)?;
         let state = Arc::new(Monitor {
-            mode: new.mode,
+            timing: Mutex::new(timing),
             edid: new.edid.into(),
             drain: Mutex::new(None),
         });
@@ -330,6 +340,32 @@ impl Idd for Windows {
         // SAFETY: core departs a monitor once, only if it arrived on the running
         // adapter. Windows frees it afterwards; nothing uses it again.
         let _ = unsafe { call_iddcx!(IddCxMonitorDeparture, monitor.0) };
+    }
+
+    fn update_mode(&self, monitor: MonitorHandle, mode: Mode) -> Result<(), Status> {
+        // SAFETY: core changes the mode only of a monitor that arrived on the running
+        // adapter and has not departed.
+        let state = unsafe { self::monitor(monitor.0) }.ok_or(Status::Unsuccessful)?;
+        // The timing it listed for this size, as `EvtIddCxParseMonitorDescription` gave
+        // it to Windows.
+        let own =
+            prostir_display_edid::preferred_timing(&state.edid).ok_or(Status::Unsuccessful)?;
+        let timing = listed_timing(own, mode.width, mode.height).ok_or(Status::InvalidParameter)?;
+        let old = state.set_timing(timing);
+        let mut target = target_mode(&timing);
+        let args = IDARG_IN_UPDATEMODES {
+            Reason: IDDCX_UPDATE_REASON::IDDCX_UPDATE_REASON_OTHER,
+            TargetModeCount: 1,
+            pTargetModes: &raw mut target,
+        };
+        // SAFETY: the monitor is live (above); `args` and `target` live through the call.
+        let status = unsafe { call_iddcx!(IddCxMonitorUpdateModes, monitor.0, &args) };
+        if NT_SUCCESS(status) {
+            Ok(())
+        } else {
+            state.set_timing(old);
+            Err(Status::Unsuccessful)
+        }
     }
 
     fn set_render_adapter(&self, adapter: Adapter, luid: Luid) -> Result<(), Status> {

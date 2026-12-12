@@ -36,8 +36,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 pub use prostir_display_edid::{Mode, Timing};
 use prostir_driver_interface::display::{
     ADD_HDR10, AddReply, AddRequest, FEATURE_HDR10, INTERFACE_MAJOR, INTERFACE_MINOR, MAX_HANDLES,
-    MAX_HANDLES_PER_USER, MonitorName, RemoveRequest, SetRenderAdapterRequest, UpdateModeRequest,
-    VersionRequest,
+    MAX_HANDLES_PER_USER, MonitorName, RemoveRequest, SetRenderAdapterRequest, UPDATE_IN_PLACE,
+    UPDATE_MADE_AGAIN, UpdateModeReply, UpdateModeRequest, VersionRequest,
 };
 use prostir_driver_interface::{Guid, Luid, Message, Status};
 
@@ -118,7 +118,7 @@ pub struct NewMonitor<'a> {
     pub connector: u32,
     /// IddCx's `MonitorContainerId` ([`container_id`]).
     pub container_id: Guid,
-    /// The one mode.
+    /// The mode it shows now.
     pub mode: Mode,
     /// The EDID, made from the serial, the name and the mode.
     pub edid: &'a [u8],
@@ -163,6 +163,14 @@ pub trait Idd {
 
     /// Removes the monitor from Windows (`IddCxMonitorDeparture`).
     fn depart(&self, monitor: Self::Monitor);
+
+    /// Changes the monitor's mode in place (`IddCxMonitorUpdateModes`), to the timing
+    /// of `mode`'s size that it listed when it was made ([`listed_timings`]).
+    ///
+    /// # Errors
+    ///
+    /// The status the `UPDATE_MODE` fails with; the monitor keeps its mode.
+    fn update_mode(&self, monitor: Self::Monitor, mode: Mode) -> Result<(), Status>;
 
     /// Asks Windows to render on this GPU (`IddCxAdapterSetRenderAdapter`).
     ///
@@ -256,6 +264,11 @@ struct Entry<M> {
     name: MonitorName,
     flags: u32,
     mode: Mode,
+    /// The mode it was made with: it lists [`listed_timings`] of this mode's timing.
+    made_with: Mode,
+    /// Where Windows shows it, as `ADD` and `UPDATE_MODE` answer.
+    luid: Luid,
+    target: u32,
     state: State,
     /// Its handle closed while `ADD` was making it.
     orphan: bool,
@@ -451,6 +464,9 @@ impl<I: Idd> Driver<I> {
                 name: request.name,
                 flags: request.flags,
                 mode,
+                made_with: mode,
+                luid: Luid::default(),
+                target: 0,
                 state: State::Creating,
                 orphan: false,
                 made_on: generation,
@@ -496,6 +512,8 @@ impl<I: Idd> Driver<I> {
                 *slot = Some(arrival.monitor);
                 if let Some(e) = t.entry_mut(id) {
                     e.state = State::Live;
+                    e.luid = arrival.adapter_luid;
+                    e.target = arrival.target_id;
                 }
                 Ok(AddReply {
                     monitor: id,
@@ -523,18 +541,22 @@ impl<I: Idd> Driver<I> {
         }
     }
 
-    /// `UPDATE_MODE`: gives a monitor of `handle` a new mode; it keeps its id, serial
-    /// and place.
+    /// `UPDATE_MODE`: gives a monitor of `handle` a new mode. A mode it listed when it
+    /// was made ([`is_listed`]) changes in place; any other makes it again, with the
+    /// same id, serial, connector index and container id (`IddCxMonitorUpdateModes`
+    /// changes only the target's modes, and Windows does not use one the monitor did
+    /// not list: O5, seen on a real PC).
     ///
     /// # Errors
     ///
-    /// The statuses of INTERFACE.md, section 5, "UPDATE_MODE".
+    /// The statuses of INTERFACE.md, section 5, "UPDATE_MODE". When the new mode cannot
+    /// be made, the old one is made again; when that fails too, the monitor is gone.
     pub fn update_mode(
         &self,
         handle: HandleId,
         caller: Option<&Caller>,
         request: &UpdateModeRequest,
-    ) -> Result<(), Status> {
+    ) -> Result<UpdateModeReply, Status> {
         let mode = Mode {
             width: request.width,
             height: request.height,
@@ -549,7 +571,11 @@ impl<I: Idd> Driver<I> {
             prostir_display_edid::build(entry.serial, entry.name.as_bytes(), mode)
                 .map_err(|_| Status::InvalidParameter)?;
             if entry.mode == mode {
-                return Ok(());
+                return Ok(UpdateModeReply {
+                    outcome: UPDATE_IN_PLACE,
+                    adapter_luid: entry.luid,
+                    target_id: entry.target,
+                });
             }
             let cell = Arc::clone(&entry.cell);
             t.current(request.monitor).ok_or(Status::DeviceNotReady)?;
@@ -557,34 +583,52 @@ impl<I: Idd> Driver<I> {
         };
 
         let mut slot = lock(&cell);
-        let (monitor, adapter, generation, again, flight) = {
+        let (monitor, adapter, generation, again, made_with, at, flight) = {
             let mut t = lock(&self.table);
             let found = t
                 .entry(request.monitor)
                 .filter(|e| e.state == State::Live)
-                .map(|e| Again {
-                    id: e.id,
-                    serial: e.serial,
-                    connector: e.connector,
-                    name: e.name,
-                    flags: e.flags,
-                    mode: e.mode,
+                .map(|e| {
+                    let again = Again {
+                        id: e.id,
+                        serial: e.serial,
+                        connector: e.connector,
+                        name: e.name,
+                        flags: e.flags,
+                        mode: e.mode,
+                    };
+                    (again, e.made_with, (e.luid, e.target))
                 });
             let current = t.current(request.monitor).is_some();
             let generation = t.generation;
             match (*slot, found, current) {
-                (Some(monitor), Some(again), true) => match self.begin(&mut t, generation) {
-                    Some((adapter, flight)) => (monitor, adapter, generation, again, flight),
-                    None => return Err(Status::DeviceNotReady),
-                },
+                (Some(monitor), Some((again, made_with, at)), true) => {
+                    match self.begin(&mut t, generation) {
+                        Some((adapter, flight)) => {
+                            (monitor, adapter, generation, again, made_with, at, flight)
+                        }
+                        None => return Err(Status::DeviceNotReady),
+                    }
+                }
                 (_, Some(_), false) => return Err(Status::DeviceNotReady),
                 _ => return Err(Status::NotFound),
             }
         };
-        // `IddCxMonitorUpdateModes` changes only the target's modes, and Windows does not
-        // use one outside the EDID's (O5, seen on a real PC): the monitor leaves and comes
-        // back with a new EDID and the same id, serial, connector index and container id,
-        // so its target id stays.
+
+        if is_listed(made_with, mode) {
+            let changed = self.idd.update_mode(monitor, mode);
+            drop(flight);
+            changed?;
+            if let Some(e) = lock(&self.table).entry_mut(request.monitor) {
+                e.mode = mode;
+            }
+            return Ok(UpdateModeReply {
+                outcome: UPDATE_IN_PLACE,
+                adapter_luid: at.0,
+                target_id: at.1,
+            });
+        }
+
         // TODO(#4): no `Gone` or `Arrived` event for this: the id and target stay.
         self.idd.depart(monitor);
         *slot = None;
@@ -608,15 +652,23 @@ impl<I: Idd> Driver<I> {
                 *slot = Some(arrival.monitor);
                 if let Some(e) = t.entry_mut(request.monitor) {
                     e.mode = now;
+                    e.made_with = now;
                     e.made_on = generation;
+                    e.luid = arrival.adapter_luid;
+                    e.target = arrival.target_id;
                 }
+                status.map(|()| UpdateModeReply {
+                    outcome: UPDATE_MADE_AGAIN,
+                    adapter_luid: arrival.adapter_luid,
+                    target_id: arrival.target_id,
+                })
             }
             None => {
                 t.monitors.retain(|e| e.id != request.monitor);
                 // TODO(#4): a `Gone` event with `GONE_FAILED`.
+                status.and(Err(Status::Unsuccessful))
             }
         }
-        status
     }
 
     /// Builds the EDID and makes the monitor in Windows.
@@ -788,6 +840,9 @@ impl<I: Idd> Driver<I> {
                 *slot = Some(arrival.monitor);
                 if let Some(e) = t.entry_mut(id) {
                     e.made_on = generation;
+                    e.made_with = e.mode;
+                    e.luid = arrival.adapter_luid;
+                    e.target = arrival.target_id;
                 }
                 // TODO(#4): an `Arrived` event with the new CCD ids.
             }
@@ -816,6 +871,122 @@ impl<I: Idd> Driver<I> {
     pub fn close(&self, handle: HandleId) {
         self.cleanup(handle);
     }
+}
+
+/// The sizes every monitor lists to Windows besides its own, at its own refresh rate,
+/// so that `UPDATE_MODE` to one of them changes the mode in place (ARCHITECTURE.md,
+/// section 4). Windows takes a monitor's list only when it arrives, and IddCx refused
+/// a list of about 200 modes on a real PC (176 worked), so the list is short: the
+/// common desktop and laptop sizes of each aspect ratio (16:9, 16:10, 4:3 and 5:4, 3:2),
+/// ultrawide and super-ultrawide, square, and portrait, at most 7680 wide and 3840 high.
+/// With the monitor's own mode, at most 44 ([`listed_timings`]).
+pub const SIZES: [(u32, u32); 43] = [
+    // 16:9
+    (1280, 720),
+    (1366, 768),
+    (1600, 900),
+    (1920, 1080),
+    (2048, 1152),
+    (2560, 1440),
+    (2880, 1620),
+    (3200, 1800),
+    (3840, 2160),
+    (5120, 2880),
+    // 16:10
+    (1280, 800),
+    (1440, 900),
+    (1680, 1050),
+    (1920, 1200),
+    (2560, 1600),
+    (2880, 1800),
+    (3840, 2400),
+    // 4:3 and 5:4
+    (640, 480),
+    (800, 600),
+    (1024, 768),
+    (1280, 960),
+    (1280, 1024),
+    (1600, 1200),
+    (2048, 1536),
+    // 3:2
+    (1920, 1280),
+    (2160, 1440),
+    (3000, 2000),
+    // 21:9 and 64:27
+    (2560, 1080),
+    (3440, 1440),
+    (3840, 1600),
+    (5120, 2160),
+    // 32:9
+    (3840, 1080),
+    (5120, 1440),
+    (7680, 2160),
+    // 1:1
+    (1080, 1080),
+    (1440, 1440),
+    (2160, 2160),
+    // Portrait
+    (720, 1280),
+    (1080, 1920),
+    (1440, 2560),
+    (2160, 3840),
+    (1200, 1920),
+    (1600, 2560),
+];
+
+/// The timings a monitor lists to Windows (`EvtIddCxParseMonitorDescription`), from
+/// the timing of its EDID: that one first, then each of [`SIZES`] of another size, at
+/// the same refresh rate. The driver has only the EDID there, so the list comes from
+/// the timing, and `UPDATE_MODE` takes a size's timing from this same list.
+#[must_use]
+pub fn listed_timings(own: Timing) -> Vec<Timing> {
+    let mut timings = Vec::with_capacity(SIZES.len().saturating_add(1));
+    timings.push(own);
+    let Some(refresh_mhz) = refresh_mhz(&own) else {
+        return timings;
+    };
+    for &(width, height) in &SIZES {
+        if (width, height) == (own.h_active, own.v_active) {
+            continue;
+        }
+        let mode = Mode {
+            width,
+            height,
+            refresh_mhz,
+        };
+        if let Ok(timing) = Timing::for_mode(mode) {
+            timings.push(timing);
+        }
+    }
+    timings
+}
+
+/// The listed timing of a size, for a monitor whose EDID has `own` ([`listed_timings`]).
+#[must_use]
+pub fn listed_timing(own: Timing, width: u32, height: u32) -> Option<Timing> {
+    listed_timings(own)
+        .into_iter()
+        .find(|t| (t.h_active, t.v_active) == (width, height))
+}
+
+/// Whether a monitor made with `made_with` listed `mode`: the same refresh rate, and a
+/// size of [`listed_timings`].
+#[must_use]
+pub fn is_listed(made_with: Mode, mode: Mode) -> bool {
+    mode.refresh_mhz == made_with.refresh_mhz
+        && Timing::for_mode(made_with)
+            .is_ok_and(|own| listed_timing(own, mode.width, mode.height).is_some())
+}
+
+/// A timing's refresh rate in millihertz, rounded; `None` for an empty timing.
+fn refresh_mhz(t: &Timing) -> Option<u32> {
+    let h_total = u64::from(t.h_active.checked_add(t.h_blank)?);
+    let v_total = u64::from(t.v_active.checked_add(t.v_blank)?);
+    let pixels = h_total.checked_mul(v_total).filter(|&p| p > 0)?;
+    // 10 kHz is 10^7 millihertz per pixel of a frame.
+    let rate = u64::from(t.clock_10khz).checked_mul(10_000_000)?;
+    let rounded = rate.checked_add(pixels.checked_div(2)?)?.checked_div(pixels)?;
+    u32::try_from(rounded).ok().filter(|&r| r > 0)
 }
 
 /// The `ConnectorIndex` of a new monitor (ARCHITECTURE.md, section 4): `serial % 16`,

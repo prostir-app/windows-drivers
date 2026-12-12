@@ -85,7 +85,7 @@ Windows' `CTL_CODE` builds them. The codes are those of `display::IOCTL_*`.
 |---|---|---|---|---|---|---|
 | `VERSION` | `0x800` | `0x00222000` | buffered | any | `VersionRequest` | `VersionReply` |
 | `ADD` | `0x801` | `0x0022E004` | buffered | read and write | `AddRequest` | `AddReply` |
-| `UPDATE_MODE` | `0x802` | `0x0022E008` | buffered | read and write | `UpdateModeRequest` | none |
+| `UPDATE_MODE` | `0x802` | `0x0022E008` | buffered | read and write | `UpdateModeRequest` | `UpdateModeReply` |
 | `REMOVE` | `0x803` | `0x0022E00C` | buffered | read and write | `RemoveRequest` | none |
 | `SET_RENDER_ADAPTER` | `0x804` | `0x0022E010` | buffered | read and write | `SetRenderAdapterRequest` | none |
 | `WAIT_EVENT` | `0x805` | `0x0022E014` | buffered | read and write | none | `Event` |
@@ -135,7 +135,8 @@ A reader of a structure:
 - MUST read the fields it knows that `size` covers, MUST treat known fields past `size`
   as zero, and MUST ignore bytes past the fields it knows.
 
-A writer of an answer (`VersionReply`, `AddReply`, `Event`, `CursorShapeReply`):
+A writer of an answer (`VersionReply`, `AddReply`, `UpdateModeReply`, `Event`,
+`CursorShapeReply`):
 
 - MUST accept any output buffer at least as long as the answer's 1.0 size, and MUST
   refuse a shorter one with `STATUS_BUFFER_TOO_SMALL`.
@@ -196,6 +197,13 @@ of the interface crate MUST check this over arbitrary bytes.
     pub width: u32,             //  8
     pub height: u32,            // 12
     pub refresh_mhz: u32,       // 16
+}
+
+#[repr(C)] pub struct UpdateModeReply {                                  // 1.0 size 20
+    pub size: u32,              //  0
+    pub outcome: u32,           //  4  UPDATE_IN_PLACE or UPDATE_MADE_AGAIN
+    pub adapter_luid: Luid,     //  8  as in AddReply, now
+    pub target_id: u32,         // 16  as in AddReply, now
 }
 
 #[repr(C)] pub struct RemoveRequest {                                    // 1.0 size 8
@@ -264,6 +272,8 @@ Constants of 1.0:
 | `FEATURE_HDR10` | `1 << 2` | `ADD_HDR10` works (IddCx 1.10 and later). |
 | `ADD_HDR10` | `1 << 0` | An HDR10 monitor. |
 | `ADD_CURSOR_IN_FRAME` | `1 << 1` | No hardware cursor: Windows draws the cursor into the frames. |
+| `UPDATE_IN_PLACE` | 1 | `UPDATE_MODE` changed the mode in place. |
+| `UPDATE_MADE_AGAIN` | 2 | `UPDATE_MODE` made the monitor again with the new mode. |
 | `EVENT_FRAME` | 1 | A new frame. |
 | `EVENT_CURSOR` | 2 | The cursor moved or changed. |
 | `EVENT_TEXTURES` | 3 | A new set of textures. |
@@ -384,14 +394,37 @@ Monitor ids are never 0 and are not used again while the driver host runs.
 
 ### UPDATE_MODE
 
-Input: `UpdateModeRequest`. Output: none.
+Input: `UpdateModeRequest`. Output: `UpdateModeReply`, at least 20 bytes.
 
-The monitor keeps its id, serial and place; only its one mode changes. The same mode
-rules as `ADD` apply. A monitor the handle does not own gets `STATUS_NOT_FOUND`. The
-call returns when the driver has told Windows of the new mode; new textures follow as a
-`Textures` event once Windows uses it. On a real PC and on the CI runner, Windows put
-the monitor back on the desktop at the new mode, in its place, without the program
-setting it through CCD.
+The same mode rules as `ADD` apply, with the same statuses, and a call refused for them
+changes nothing. A monitor the handle does not own gets `STATUS_NOT_FOUND`; a call while
+the adapter is not started gets `STATUS_DEVICE_NOT_READY`; the session gate (section 11)
+applies. A mode equal to the current one changes nothing and answers `UPDATE_IN_PLACE`.
+
+A monitor lists to Windows, when it is made, its own mode and a fixed set of other sizes
+at the same refresh rate (ARCHITECTURE.md, section 4, has the list). Windows takes that
+list only then. So the change is one of two, and the reply's `outcome` says which:
+
+- `UPDATE_IN_PLACE`: the new mode has a listed size and the same refresh rate. Windows
+  changed the mode in place: the monitor keeps its target, its place on the desktop and
+  its windows. A listed size larger than the desktop's may keep the desktop's size,
+  scaled to the new mode, until the program sets it through CCD. The refresh rate is
+  the monitor's, read back from its EDID timing: it may differ from the one asked for by
+  up to 0.15 %, much less for usual modes.
+- `UPDATE_MADE_AGAIN`: any other mode. The monitor left Windows and came back with the
+  new mode and the same id, serial, connector and target, so Windows may have moved its
+  windows, and it may come back off the desktop. The program places it again through
+  CCD with `adapter_luid` and `target_id`. Its listed sizes are now at the new refresh
+  rate.
+
+The id and serial always stay; the place and the windows stay only when the reply says
+`UPDATE_IN_PLACE`. The call returns when Windows has the new mode; new textures follow
+as a `Textures` event once Windows uses it.
+
+When the change fails, the call fails and the driver keeps the old mode: in place, it
+was never changed; made again, the driver makes the monitor again with its old mode.
+If that fails too, the monitor is gone: the call fails, the id is dead, and a `Gone`
+event with `GONE_FAILED` says so (once events come, #4).
 
 ### REMOVE
 
@@ -650,7 +683,9 @@ which it could already capture. An administrator can do anything on the PC.
 ## 12. Versions of this document
 
 - 1.0 (not released yet): the first version. Amended before release: only a handle
-  opened for writing gets state, and one user gets at most 8 (`MAX_HANDLES_PER_USER`).
+  opened for writing gets state, and one user gets at most 8 (`MAX_HANDLES_PER_USER`);
+  `UPDATE_MODE` answers `UpdateModeReply`, which says whether the mode changed in place
+  or the monitor was made again, and the monitor keeps its place only in place.
 
 This build of the driver (#3) answers `WAIT_EVENT` and `CURSOR_SHAPE` with
 `STATUS_NOT_IMPLEMENTED` until #4 adds them. That is a fact of this build, not part of
