@@ -12,6 +12,7 @@ mod caller;
 mod context;
 mod device;
 mod entry;
+mod frames;
 mod iddcx;
 mod ioctl;
 

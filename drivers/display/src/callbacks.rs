@@ -10,8 +10,8 @@
 
 use prostir_display_core::{HandleId, MAX_MONITORS, Timing};
 use wdk_sys::{
-    NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
-    WDF_POWER_DEVICE_STATE, WDFDEVICE, WDFFILEOBJECT, call_unsafe_wdf_function_binding,
+    NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, WDF_POWER_DEVICE_STATE,
+    WDFDEVICE, WDFFILEOBJECT, call_unsafe_wdf_function_binding,
 };
 
 use crate::device::{self, ADAPTER_CONTEXT, Adapter, monitor_mode, target_mode};
@@ -211,19 +211,35 @@ pub(crate) extern "C" fn adapter_commit_modes(
     STATUS_SUCCESS
 }
 
-/// Windows gave a monitor a swap chain to drain.
+/// Windows gave a monitor a swap chain to drain (`frames.rs`).
 pub(crate) extern "C" fn monitor_assign_swap_chain(
-    _monitor: IDDCX_MONITOR,
-    _args: *const IDARG_IN_SETSWAPCHAIN,
+    monitor: IDDCX_MONITOR,
+    args: *const IDARG_IN_SETSWAPCHAIN,
 ) -> NTSTATUS {
-    // TODO(#4): drain it on the monitor's own thread, copy each frame into a free
-    // texture of the ring, send `Textures` and `Frame` events.
-    STATUS_NOT_IMPLEMENTED
+    // SAFETY: IddCx passes its own arguments, valid during the call.
+    let Some(args) = (unsafe { args.as_ref() }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: a callback of the live monitor.
+    match unsafe { device::monitor(monitor) } {
+        Some(state) => state.assign(args),
+        // Not one of ours: refusing it would end the driver host, so the swap chain
+        // is deleted and Windows makes a new one.
+        None => {
+            // SAFETY: the swap chain IddCx just assigned, used by nothing else.
+            unsafe { call_unsafe_wdf_function_binding!(WdfObjectDelete, args.hSwapChain.cast()) };
+        }
+    }
+    STATUS_SUCCESS
 }
 
-/// Windows took a monitor's swap chain back.
-pub(crate) extern "C" fn monitor_unassign_swap_chain(_monitor: IDDCX_MONITOR) -> NTSTATUS {
-    // TODO(#4): stop the monitor's thread; the textures stay until the next one.
+/// Windows took a monitor's swap chain back: its thread stops. TODO(#4): the textures
+/// stay until the next swap chain.
+pub(crate) extern "C" fn monitor_unassign_swap_chain(monitor: IDDCX_MONITOR) -> NTSTATUS {
+    // SAFETY: a callback of the live monitor.
+    if let Some(state) = unsafe { device::monitor(monitor) } {
+        state.unassign();
+    }
     STATUS_SUCCESS
 }
 

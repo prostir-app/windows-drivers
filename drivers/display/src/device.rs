@@ -19,12 +19,13 @@ use wdk_sys::{
 };
 
 use crate::context::ContextType;
+use crate::frames::Drain;
 use crate::iddcx::{
-    _IDDSTRUCTENUM, IDARG_IN_ADAPTERSETRENDERADAPTER, IDARG_IN_MONITORCREATE, IDARG_IN_UPDATEMODES,
-    IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE, IDDCX_ADAPTER, IDDCX_MONITOR,
-    IDDCX_MONITOR_DESCRIPTION, IDDCX_MONITOR_DESCRIPTION_TYPE, IDDCX_MONITOR_INFO,
-    IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_TARGET_MODE, IDDCX_UPDATE_REASON,
-    call_iddcx, call_iddcx_void, structure_size,
+    _IDDSTRUCTENUM, IDARG_IN_ADAPTERSETRENDERADAPTER, IDARG_IN_MONITORCREATE,
+    IDARG_IN_SETSWAPCHAIN, IDARG_IN_UPDATEMODES, IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE,
+    IDDCX_ADAPTER, IDDCX_MONITOR, IDDCX_MONITOR_DESCRIPTION, IDDCX_MONITOR_DESCRIPTION_TYPE,
+    IDDCX_MONITOR_INFO, IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_TARGET_MODE,
+    IDDCX_UPDATE_REASON, call_iddcx, call_iddcx_void, structure_size,
 };
 
 /// The WDF device's context: a `Box<Driver<Windows>>`.
@@ -105,6 +106,8 @@ pub struct Monitor {
     mode: Mutex<Mode>,
     /// The EDID that IddCx was given, kept as long as the monitor lives.
     edid: Box<[u8]>,
+    /// The thread that drains the monitor's swap chain, while it has one.
+    drain: Mutex<Option<Drain>>,
 }
 
 impl Monitor {
@@ -116,6 +119,24 @@ impl Monitor {
     fn set_mode(&self, mode: Mode) -> Mode {
         let mut current = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
         core::mem::replace(&mut *current, mode)
+    }
+
+    /// Windows gave the monitor a swap chain: the old one's thread stops, a new one
+    /// drains it.
+    pub fn assign(&self, args: &IDARG_IN_SETSWAPCHAIN) {
+        let mut drain = self.drain.lock().unwrap_or_else(PoisonError::into_inner);
+        *drain = None;
+        *drain = Drain::start(args);
+    }
+
+    /// Windows took the swap chain back: its thread stops.
+    pub fn unassign(&self) {
+        let old = self
+            .drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(old);
     }
 }
 
@@ -235,6 +256,7 @@ impl Idd for Windows {
         let state = Arc::new(Monitor {
             mode: Mutex::new(new.mode),
             edid: new.edid.into(),
+            drain: Mutex::new(None),
         });
         let (Some(info_size), Some(description_size)) = (
             structure_size::<IDDCX_MONITOR_INFO>(_IDDSTRUCTENUM::INDEX_IDDCX_MONITOR_INFO),
