@@ -798,7 +798,7 @@ fn all() -> Result<(), String> {
     );
 
     // UPDATE_MODE.
-    update_mode(r, &a, &first);
+    update_mode(&mut r, &a, &first);
     r.refused(
         "update, 100x100",
         a.update(first.monitor, 100, 100, 60_000),
