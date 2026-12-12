@@ -1,14 +1,16 @@
 //! Loading the driver and making its device.
 
+use prostir_display_core::Driver;
 use prostir_driver_interface::display::INTERFACE_GUID;
 use wdk_sys::{
     _WDF_FILEOBJECT_CLASS, _WDF_TRI_STATE, GUID, NT_SUCCESS, NTSTATUS, PCUNICODE_STRING,
-    PDRIVER_OBJECT, PWDFDEVICE_INIT, STATUS_NOT_SUPPORTED, ULONG, WDF_DRIVER_CONFIG,
-    WDF_FILEOBJECT_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES, WDFDEVICE, WDFDRIVER,
-    call_unsafe_wdf_function_binding,
+    PDRIVER_OBJECT, PWDFDEVICE_INIT, STATUS_INSUFFICIENT_RESOURCES, STATUS_NOT_SUPPORTED, ULONG,
+    WDF_DRIVER_CONFIG, WDF_FILEOBJECT_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES,
+    WDF_PNPPOWER_EVENT_CALLBACKS, WDFDEVICE, WDFDRIVER, call_unsafe_wdf_function_binding,
 };
 
 use crate::callbacks;
+use crate::device::{self, DEVICE_CONTEXT, FILE_CONTEXT, Windows};
 use crate::iddcx::{self, _IDDSTRUCTENUM, IDD_CX_CLIENT_CONFIG, call_iddcx};
 use crate::ioctl;
 
@@ -48,8 +50,8 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
     // Windows closes its handles and WDF calls `file_cleanup`.
     let mut files = WDF_FILEOBJECT_CONFIG {
         Size: size_of::<WDF_FILEOBJECT_CONFIG>() as ULONG,
-        EvtDeviceFileCreate: None,
-        EvtFileClose: None,
+        EvtDeviceFileCreate: Some(callbacks::file_create),
+        EvtFileClose: Some(callbacks::file_close),
         EvtFileCleanup: Some(callbacks::file_cleanup),
         AutoForwardCleanupClose: _WDF_TRI_STATE::WdfUseDefault,
         FileObjectClass: _WDF_FILEOBJECT_CLASS::WdfFileObjectWdfCannotUseFsContexts,
@@ -60,8 +62,20 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
             WdfDeviceInitSetFileObjectConfig,
             init,
             &mut files,
-            WDF_NO_OBJECT_ATTRIBUTES,
+            &mut FILE_CONTEXT.attributes(None),
         );
+    }
+
+    // The adapter starts when the device powers up, and stops when it powers down.
+    let mut power = WDF_PNPPOWER_EVENT_CALLBACKS {
+        Size: size_of::<WDF_PNPPOWER_EVENT_CALLBACKS>() as ULONG,
+        EvtDeviceD0Entry: Some(callbacks::d0_entry),
+        EvtDeviceD0Exit: Some(callbacks::d0_exit),
+        ..WDF_PNPPOWER_EVENT_CALLBACKS::default()
+    };
+    // SAFETY: `init` comes from WDF, before the device is made.
+    unsafe {
+        call_unsafe_wdf_function_binding!(WdfDeviceInitSetPnpPowerEventCallbacks, init, &mut power,);
     }
 
     let Some(size) =
@@ -88,17 +102,20 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
     }
 
     let mut device: WDFDEVICE = WDF_NO_HANDLE.cast();
+    // The device's context owns the monitor table.
+    let mut attributes = DEVICE_CONTEXT.attributes(Some(device::device_destroyed));
     // SAFETY: `init` is still WDF's, and set up above; `device` receives the device.
     let status = unsafe {
-        call_unsafe_wdf_function_binding!(
-            WdfDeviceCreate,
-            &mut init,
-            WDF_NO_OBJECT_ATTRIBUTES,
-            &mut device,
-        )
+        call_unsafe_wdf_function_binding!(WdfDeviceCreate, &mut init, &mut attributes, &mut device,)
     };
     if !NT_SUCCESS(status) {
         return status;
+    }
+    // No feature yet: frames and the cursor come with #4.
+    let driver = Box::new(Driver::new(Windows, 0));
+    // SAFETY: the device was just made with `DEVICE_CONTEXT`; no callback ran yet.
+    if !unsafe { device::set_driver(device, driver) } {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     let guid = GUID {
@@ -120,9 +137,6 @@ extern "C" fn device_add(_driver: WDFDRIVER, mut init: PWDFDEVICE_INIT) -> NTSTA
         return status;
     }
 
-    // TODO(#3): start the adapter in EvtDeviceD0Entry (`IddCxAdapterInitAsync`, with
-    // `MAX_MONITORS` as `MaxMonitorsSupported`) and keep the monitor table in the
-    // device's context.
     // SAFETY: `device` was made with `init` set up by `IddCxDeviceInitConfig`.
     unsafe { call_iddcx!(IddCxDeviceInitialize, device) }
 }

@@ -98,3 +98,59 @@ jobs:
       - name: Driver exports
         shell: pwsh
         run: '& "$env:LIBCLANG_PATH\llvm-readobj.exe" --coff-exports target\debug\prostir_display.dll'
+
+      # The driver on this throwaway VM (issue #3): a test certificate made here, trusted
+      # here only, the package signed with it, the device made and the hardware test run.
+      # Never done on a person's PC (AGENTS.md, rule 7). The runner is a user process in
+      # the console session, so the test runs as a desktop user would.
+      - name: Driver, test certificate (this VM only)
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Prostir Display CI (this VM only)' -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddDays(1)
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\ci.cer" | Out-Null
+          Import-Certificate -FilePath "$env:RUNNER_TEMP\ci.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate -FilePath "$env:RUNNER_TEMP\ci.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          "CI_CERT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          bcdedit /enum '{current}' | Select-String testsigning
+      - name: Driver, package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = { param($name) Get-ChildItem $env:WDKContentRoot, 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object FullName -match '\\x(64|86)\\' | Sort-Object { $_.FullName -notmatch '\\x64\\' }, FullName -Descending | Select-Object -First 1 -ExpandProperty FullName }
+          $stampinf = & $tool stampinf.exe; $inf2cat = & $tool Inf2Cat.exe; $signtool = & $tool signtool.exe
+          "stampinf $stampinf"; "Inf2Cat $inf2cat"; "signtool $signtool"
+          $pkg = "$env:RUNNER_TEMP\pkg"
+          New-Item -ItemType Directory $pkg | Out-Null
+          Copy-Item target\debug\prostir_display.dll $pkg
+          Copy-Item drivers\display\prostir-display.inx "$pkg\prostir_display.inf"
+          & $stampinf -f "$pkg\prostir_display.inf" -a amd64 -u 2.33.0 -v 0.1.0.0 -d *
+          if ($LASTEXITCODE) { throw "stampinf $LASTEXITCODE" }
+          & $inf2cat /driver:$pkg /os:10_NI_X64
+          if ($LASTEXITCODE) { throw "Inf2Cat $LASTEXITCODE" }
+          & $signtool sign /fd SHA256 /sm /s My /sha1 $env:CI_CERT "$pkg\prostir_display.dll" "$pkg\prostir_display.cat"
+          if ($LASTEXITCODE) { throw "signtool $LASTEXITCODE" }
+          "CI_PKG=$pkg" >> $env:GITHUB_ENV
+      - name: Driver, devcon
+        shell: pwsh
+        run: |
+          # From the pinned WDK package (WDK_VERSION), nothing else.
+          $devcon = Get-ChildItem $env:WDKContentRoot -Recurse -Filter devcon.exe -ErrorAction SilentlyContinue | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $devcon) { throw "no devcon in $env:WDKContentRoot" }
+          "devcon $devcon"
+          "CI_DEVCON=$devcon" >> $env:GITHUB_ENV
+      - name: Driver, install
+        shell: pwsh
+        run: |
+          $t0 = Get-Date
+          & $env:CI_DEVCON install "$env:CI_PKG\prostir_display.inf" 'Root\ProstirDisplay'
+          "devcon exit $LASTEXITCODE"
+          Start-Sleep 10
+          Get-PnpDevice | Where-Object { $_.HardwareID -contains 'Root\ProstirDisplay' } | ForEach-Object {
+            "$($_.InstanceId) [$($_.Status)] problem $($_.Problem)"
+          }
+          Get-PnpDevice -Class Display | ForEach-Object { "display: $($_.FriendlyName) [$($_.Status)]" }
+          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$t0} -ErrorAction SilentlyContinue | Where-Object ProviderName -match 'WUDF|DriverFrameworks|CodeIntegrity' | ForEach-Object { "$($_.ProviderName) $($_.Id): $($_.Message -replace '\s+', ' ')" }
+          $ok = Get-PnpDevice | Where-Object { $_.HardwareID -contains 'Root\ProstirDisplay' -and $_.Status -eq 'OK' }
+          if (-not $ok) { throw 'the device did not start' }
+      - name: Driver, hardware test
+        run: target\debug\prostir-display-test.exe all

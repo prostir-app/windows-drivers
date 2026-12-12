@@ -20,8 +20,9 @@ target-umdf-version-minor = 33
 crate-type = ["cdylib"]
 
 [dependencies]
+prostir-display-core.workspace = true
+prostir-display-edid.workspace = true
 prostir-driver-interface.workspace = true
-# `prostir-display-edid` joins when monitors are made (#3).
 wdk-sys.workspace = true
 
 [build-dependencies]

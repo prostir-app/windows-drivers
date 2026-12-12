@@ -2,10 +2,21 @@
 resolver = "3"
 # One crate per driver under `drivers/`, each with its own crates beside it; the
 # interface the Prostir program shares with the drivers in `interface/`.
-members = ["interface", "drivers/display", "drivers/display/edid"]
+members = [
+    "interface",
+    "drivers/display",
+    "drivers/display/core",
+    "drivers/display/edid",
+    "tools/display-test",
+]
 # `cargo test` with no flags: the crates that build on any OS. The drivers build only
 # on Windows with the WDK (`cargo build --workspace`, see README.md).
-default-members = ["interface", "drivers/display/edid"]
+default-members = [
+    "interface",
+    "drivers/display/core",
+    "drivers/display/edid",
+    "tools/display-test",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +29,7 @@ rust-version = "1.91"
 
 [workspace.dependencies]
 prostir-driver-interface = { path = "interface" }
+prostir-display-core = { path = "drivers/display/core" }
 prostir-display-edid = { path = "drivers/display/edid" }
 # windows-drivers-rs (Microsoft). `wdk-build` and `wdk-sys` are released together;
 # exactly one `wdk-build` may be in the build. `bindgen` is the one `wdk-build` uses,

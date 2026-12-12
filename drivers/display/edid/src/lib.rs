@@ -12,6 +12,16 @@
 //! Pure Rust without `std`: built and tested on any OS.
 
 #![no_std]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 /// The manufacturer code, three letters (EDID's PNP ID): `PSR`, from ProStiR.
 ///
@@ -114,17 +124,32 @@ impl Timing {
         // VBI_LINES = floor(RB_MIN_V_BLANK / H_PERIOD) + 1. With f the part of a frame
         // that RB_MIN_V_BLANK takes (MIN_V_BLANK_NS * rate / 1e12, rate in mHz), that
         // is floor(f * lines / (1 - f)) + 1, here in integers.
-        let per_frame = u128::from(MIN_V_BLANK_NS) * rate;
+        let per_frame = u128::from(MIN_V_BLANK_NS)
+            .checked_mul(rate)
+            .ok_or(Error::TooLarge)?;
         let den = 1_000_000_000_000u128
             .checked_sub(per_frame)
             .filter(|&d| d > 0)
             .ok_or(Error::TooLarge)?;
-        let v_blank = (per_frame * lines / den + 1).max(u128::from(V_FRONT_MIN + V_SYNC + V_BACK));
+        let v_blank = per_frame
+            .checked_mul(lines)
+            .and_then(|n| n.checked_div(den))
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::TooLarge)?
+            .max(u128::from(V_FRONT_MIN + V_SYNC + V_BACK));
         let v_blank = u32::try_from(v_blank).map_err(|_| Error::TooLarge)?;
-        let h_total = u128::from(mode.width) + u128::from(H_BLANK);
-        let v_total = lines + u128::from(v_blank);
+        let h_total = u128::from(mode.width)
+            .checked_add(u128::from(H_BLANK))
+            .ok_or(Error::TooLarge)?;
+        let v_total = lines
+            .checked_add(u128::from(v_blank))
+            .ok_or(Error::TooLarge)?;
         // Hz = h_total * v_total * rate / 1000; in 10 kHz units, rounded down.
-        let clock = h_total * v_total * rate / 10_000_000;
+        let clock = h_total
+            .checked_mul(v_total)
+            .and_then(|n| n.checked_mul(rate))
+            .map(|n| n / 10_000_000)
+            .ok_or(Error::TooLarge)?;
         Ok(Self {
             h_active: mode.width,
             h_front: H_FRONT,
@@ -195,8 +220,8 @@ impl Timing {
             field(self.v_front).filter(|&v| v < positive)?,
             field(self.v_sync)?,
         ];
-        for (i, f) in fields.iter().enumerate() {
-            d[4 + 2 * i..6 + 2 * i].copy_from_slice(&f.to_le_bytes());
+        for (out, f) in d[4..].as_chunks_mut::<2>().0.iter_mut().zip(fields) {
+            *out = f.to_le_bytes();
         }
         Some(d)
     }
@@ -213,7 +238,9 @@ impl Edid {
     /// The EDID's bytes, 128 or 256.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..128 * self.blocks]
+        self.bytes
+            .get(..self.blocks.saturating_mul(128))
+            .unwrap_or(&self.bytes)
     }
 }
 
@@ -230,7 +257,7 @@ pub fn build(serial: u32, name: &[u8], mode: Mode) -> Result<Edid, Error> {
     let timing = Timing::for_mode(mode)?;
     let mut bytes = [0; 256];
     let (dtd, blocks) = if let Some(dtd) = timing.detailed_timing() {
-        (dtd, 1)
+        (dtd, 1_usize)
     } else {
         let extension = displayid_block(&timing).ok_or(Error::TooLarge)?;
         bytes[128..].copy_from_slice(&extension);
@@ -241,16 +268,16 @@ pub fn build(serial: u32, name: &[u8], mode: Mode) -> Result<Edid, Error> {
         })?;
         (fallback.detailed_timing().ok_or(Error::TooLarge)?, 2)
     };
-    bytes[..128].copy_from_slice(&base_block(serial, name, dtd, blocks - 1));
+    bytes[..128].copy_from_slice(&base_block(serial, name, dtd, blocks.saturating_sub(1)));
     Ok(Edid { bytes, blocks })
 }
 
 /// The 2-byte manufacturer id: three letters of 5 bits each ('A' is 1), big-endian.
 #[must_use]
 pub const fn manufacturer_id(code: [u8; 3]) -> [u8; 2] {
-    let v = (((code[0] - b'@') as u16) << 10)
-        | (((code[1] - b'@') as u16) << 5)
-        | ((code[2] - b'@') as u16);
+    let v = ((code[0].wrapping_sub(b'@') as u16) << 10)
+        | ((code[1].wrapping_sub(b'@') as u16) << 5)
+        | (code[2].wrapping_sub(b'@') as u16);
     v.to_be_bytes()
 }
 
@@ -259,12 +286,12 @@ pub const fn manufacturer_id(code: [u8; 3]) -> [u8; 2] {
 const SRGB: [u16; 8] = [655, 338, 307, 614, 154, 61, 320, 337];
 
 fn chromaticity(c: [u16; 8]) -> [u8; 10] {
-    let low = |i: usize| (c[i] & 3) as u8;
+    let low = |i: usize| c.get(i).map_or(0, |v| (v & 3) as u8);
     let mut b = [0; 10];
     b[0] = (low(0) << 6) | (low(1) << 4) | (low(2) << 2) | low(3);
     b[1] = (low(4) << 6) | (low(5) << 4) | (low(6) << 2) | low(7);
-    for (i, v) in c.iter().enumerate() {
-        b[2 + i] = (v >> 2) as u8;
+    for (out, v) in b[2..].iter_mut().zip(c) {
+        *out = (v >> 2) as u8;
     }
     b
 }
@@ -273,30 +300,36 @@ fn chromaticity(c: [u16; 8]) -> [u8; 10] {
 fn text_descriptor(tag: u8, text: &[u8]) -> [u8; 18] {
     let mut d = [0x20; 18];
     d[..5].copy_from_slice(&[0, 0, 0, tag, 0]);
-    d[5..5 + text.len()].copy_from_slice(text);
-    if text.len() < 13 {
-        d[5 + text.len()] = 0x0A;
+    let body = &mut d[5..];
+    for (out, &c) in body.iter_mut().zip(text) {
+        *out = c;
+    }
+    // A text shorter than the 13 bytes ends with a line feed.
+    if let Some(end) = body.get_mut(text.len()) {
+        *end = 0x0A;
     }
     d
 }
 
 fn decimal(mut n: u32, out: &mut [u8; 10]) -> &[u8] {
+    // From the last byte back; ten digits hold any u32.
     let mut at = out.len();
-    loop {
-        at -= 1;
-        out[at] = b'0' + (n % 10) as u8;
+    for slot in out.iter_mut().rev() {
+        *slot = b'0'.wrapping_add((n % 10) as u8);
+        at = at.saturating_sub(1);
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    &out[at..]
+    out.get(at..).unwrap_or_default()
 }
 
 fn checksum(block: &mut [u8]) {
-    let last = block.len() - 1;
-    let sum = block[..last].iter().fold(0u8, |s, &b| s.wrapping_add(b));
-    block[last] = 0u8.wrapping_sub(sum);
+    if let Some((last, body)) = block.split_last_mut() {
+        let sum = body.iter().fold(0u8, |s, &b| s.wrapping_add(b));
+        *last = 0u8.wrapping_sub(sum);
+    }
 }
 
 fn base_block(serial: u32, name: &[u8], dtd: [u8; 18], extensions: usize) -> [u8; 128] {
@@ -345,6 +378,92 @@ fn displayid_block(timing: &Timing) -> Option<[u8; 128]> {
     checksum(&mut b[1..29]);
     checksum(&mut b);
     Some(b)
+}
+
+/// The one timing an EDID made by [`build`] describes: the preferred timing of its
+/// DisplayID extension if it has one, otherwise the first detailed timing of its base
+/// block. `None` when the bytes hold neither.
+///
+/// The driver reads the EDID that IddCx hands back to it
+/// (`EvtIddCxParseMonitorDescription`), so this takes any bytes, of any length, and
+/// never panics. It does not check the checksums: the bytes are the driver's own.
+#[must_use]
+pub fn preferred_timing(edid: &[u8]) -> Option<Timing> {
+    let base = edid.get(..128)?;
+    if base.get(..8)? != [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] {
+        return None;
+    }
+    if *base.get(126)? > 0
+        && let Some(timing) = edid.get(128..256).and_then(read_displayid_block)
+    {
+        return Some(timing);
+    }
+    read_detailed_timing(base.get(54..72)?.first_chunk::<18>()?)
+}
+
+/// The timing of an 18-byte detailed timing descriptor; `None` for a display
+/// descriptor (a pixel clock of 0) or an empty mode.
+fn read_detailed_timing(d: &[u8; 18]) -> Option<Timing> {
+    let [c0, c1, h, hb, hhi, v, vb, vhi, hf, hs, vfs, low, ..] = *d;
+    let clock_10khz = u32::from(u16::from_le_bytes([c0, c1]));
+    let twelve = |lo: u8, hi: u8| u32::from(lo) | (u32::from(hi & 0xF) << 8);
+    let timing = Timing {
+        h_active: twelve(h, hhi >> 4),
+        h_blank: twelve(hb, hhi),
+        v_active: twelve(v, vhi >> 4),
+        v_blank: twelve(vb, vhi),
+        h_front: u32::from(hf) | (u32::from((low >> 6) & 3) << 8),
+        h_sync: u32::from(hs) | (u32::from((low >> 4) & 3) << 8),
+        v_front: u32::from(vfs >> 4) | (u32::from((low >> 2) & 3) << 4),
+        v_sync: u32::from(vfs & 0xF) | (u32::from(low & 3) << 4),
+        clock_10khz,
+    };
+    (clock_10khz > 0 && timing.h_active > 0 && timing.v_active > 0).then_some(timing)
+}
+
+/// The preferred type I timing of a DisplayID extension block (or its first one).
+fn read_displayid_block(block: &[u8]) -> Option<Timing> {
+    if *block.first()? != 0x70 {
+        return None;
+    }
+    // The section: version, bytes of data blocks, product type, extension count.
+    let len = usize::from(*block.get(2)?);
+    let mut rest = block.get(5..)?.get(..len)?;
+    let mut first = None;
+    while let Some((head, after)) = rest.split_first_chunk::<3>() {
+        let (tag, payload) = (head[0], usize::from(head[2]));
+        let (body, after) = after.split_at_checked(payload)?;
+        rest = after;
+        if tag == 0x03 {
+            for d in body.as_chunks::<20>().0 {
+                let preferred = d[3] & 0x80 != 0;
+                let timing = read_displayid_timing(d);
+                if preferred && timing.is_some() {
+                    return timing;
+                }
+                first = first.or(timing);
+            }
+        }
+    }
+    first
+}
+
+/// The timing of a 20-byte DisplayID 1.3 type I descriptor.
+fn read_displayid_timing(d: &[u8; 20]) -> Option<Timing> {
+    let clock_10khz = u32::from_le_bytes([d[0], d[1], d[2], 0]).saturating_add(1);
+    // Each field is the value less one; bit 15 of the sync offsets is the polarity.
+    let field = |b: [u8; 2], mask: u16| u32::from(u16::from_le_bytes(b) & mask).saturating_add(1);
+    Some(Timing {
+        h_active: field([d[4], d[5]], 0xFFFF),
+        h_blank: field([d[6], d[7]], 0xFFFF),
+        h_front: field([d[8], d[9]], 0x7FFF),
+        h_sync: field([d[10], d[11]], 0xFFFF),
+        v_active: field([d[12], d[13]], 0xFFFF),
+        v_blank: field([d[14], d[15]], 0xFFFF),
+        v_front: field([d[16], d[17]], 0x7FFF),
+        v_sync: field([d[18], d[19]], 0xFFFF),
+        clock_10khz,
+    })
 }
 
 #[cfg(test)]
@@ -517,6 +636,77 @@ mod tests {
             ..FHD60
         };
         assert_eq!(build(1, b"x", fast), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn the_timing_reads_back() {
+        let modes = [
+            (1920, 1080, 60_000),
+            (640, 480, 1_000),
+            (2560, 1440, 59_940),
+            (4095, 2160, 60_000),
+            // DisplayID: a vertical front porch over 63 lines, over 4095 pixels, a
+            // pixel clock over 655.35 MHz, and the largest the interface allows.
+            (2560, 1440, 144_000),
+            (5120, 1440, 60_000),
+            (3840, 2160, 120_000),
+            (16384, 16384, 60_000),
+        ];
+        for (width, height, refresh_mhz) in modes {
+            let mode = Mode {
+                width,
+                height,
+                refresh_mhz,
+            };
+            let e = build(7, b"Prostir-1", mode).unwrap();
+            assert_eq!(
+                preferred_timing(e.as_bytes()),
+                Some(Timing::for_mode(mode).unwrap()),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_any_bytes_never_panics() {
+        assert_eq!(preferred_timing(&[]), None);
+        assert_eq!(preferred_timing(&[0; 128]), None);
+        let good = build(1, b"x", FHD60).unwrap();
+        assert_eq!(preferred_timing(&good.as_bytes()[..127]), None);
+        let wide = build(
+            1,
+            b"x",
+            Mode {
+                width: 5120,
+                height: 1440,
+                refresh_mhz: 60_000,
+            },
+        )
+        .unwrap();
+        // A pseudo-random walk over every byte of both kinds of EDID, cut short too.
+        let mut seed = 0x9E37_79B9_u32;
+        for source in [good.as_bytes(), wide.as_bytes()] {
+            for _ in 0..20_000 {
+                let mut b = [0u8; 256];
+                b[..source.len()].copy_from_slice(source);
+                for _ in 0..4 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    b[(seed % 256) as usize] = (seed >> 8) as u8;
+                }
+                let len = (seed >> 16) as usize % 300;
+                let _ = preferred_timing(&b[..len.min(256)]);
+            }
+        }
+        // A data block whose length runs past the section.
+        let mut b = [0u8; 256];
+        b[..256].copy_from_slice(wide.as_bytes());
+        b[128 + 7] = 0xFF;
+        assert_eq!(
+            preferred_timing(&b),
+            read_detailed_timing(b[54..72].try_into().unwrap())
+        );
     }
 
     #[test]
