@@ -2,8 +2,8 @@
 
 use prostir_display_core::HandleId;
 use prostir_driver_interface::display::{
-    self as interface, AddRequest, RemoveRequest, SetRenderAdapterRequest, UpdateModeRequest,
-    VersionReply, VersionRequest,
+    self as interface, AddReply, AddRequest, RemoveRequest, SetRenderAdapterRequest,
+    UpdateModeRequest, VersionReply, VersionRequest,
 };
 use prostir_driver_interface::{Message, Status};
 use wdk_sys::{
@@ -73,6 +73,8 @@ fn dispatch(
         interface::IOCTL_VERSION => version(driver, request, input_length),
         interface::IOCTL_ADD => {
             let add = read::<AddRequest>(request)?;
+            // Before the monitor is made: a call that fails changes nothing.
+            room::<AddReply>(request)?;
             let handle = handle(request)?;
             let reply = driver
                 .add(handle, caller(request).as_ref(), &add)
@@ -151,6 +153,28 @@ fn read<T: Message>(request: WDFREQUEST) -> Result<T, NTSTATUS> {
     T::decode(input(request)?)
         .map(|(value, _)| value)
         .map_err(|e| e.status().ntstatus())
+}
+
+/// Checks that the call's output buffer holds the answer's 1.0 size, without touching
+/// it.
+fn room<T: Message>(request: WDFREQUEST) -> Result<(), NTSTATUS> {
+    let mut buffer: PVOID = core::ptr::null_mut();
+    let mut length: usize = 0;
+    // SAFETY: `request` is the one WDF gave this call, not completed yet.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfRequestRetrieveOutputBuffer,
+            request,
+            T::MIN_SIZE,
+            &mut buffer,
+            &mut length,
+        )
+    };
+    if NT_SUCCESS(status) && !buffer.is_null() && length >= T::MIN_SIZE {
+        Ok(())
+    } else {
+        Err(Status::BufferTooSmall.ntstatus())
+    }
 }
 
 /// Writes an answer into the call's output buffer, by the append rule.
