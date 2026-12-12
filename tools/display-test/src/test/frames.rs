@@ -6,8 +6,9 @@ use core::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use prostir_driver_interface::display::{
-    CURSOR_ALPHA, CURSOR_MASKED_COLOR, CURSOR_SHAPE_BUFFER, CursorShapeReply, CursorShapeRequest,
-    Event, IOCTL_CURSOR_SHAPE, IOCTL_WAIT_EVENT, TEXTURE_RING, WAIT_EVENT_MAX_PENDING,
+    CURSOR_ALPHA, CURSOR_MASKED_COLOR, CURSOR_SHAPE_BUFFER, CURSOR_SHAPE_OUTPUT_MAX,
+    CursorShapeReply, CursorShapeRequest, Event, IOCTL_CURSOR_SHAPE, IOCTL_WAIT_EVENT,
+    TEXTURE_RING, WAIT_EVENT_MAX_PENDING, WAIT_EVENT_OUTPUT_MAX,
 };
 use prostir_driver_interface::{Luid, Message, Status};
 
@@ -120,6 +121,12 @@ impl Com {
         (!object.is_null()).then_some(Self(object))
     }
 
+    /// The object a call gave, only if it succeeded: on a failure the out pointer is
+    /// not taken as an object, so nothing is released that was never given.
+    fn made(hr: i32, object: *mut c_void) -> Option<Self> {
+        if hr < 0 { None } else { Self::new(object) }
+    }
+
     fn query(&self, iid: &GUID) -> Option<Self> {
         // SAFETY: slot 0 of every COM object is `QueryInterface`.
         let query: QueryInterface = unsafe { method(self.0, 0) };
@@ -151,9 +158,7 @@ impl D3d {
         let mut factory = core::ptr::null_mut();
         // SAFETY: an IID and an out pointer that live through the call.
         let hr = unsafe { CreateDXGIFactory2(0, &IID_IDXGI_FACTORY4, &mut factory) };
-        let factory = Com::new(factory)
-            .filter(|_| hr >= 0)
-            .ok_or("no DXGI factory")?;
+        let factory = Com::made(hr, factory).ok_or("no DXGI factory")?;
         // SAFETY: an `IDXGIFactory4` has `EnumAdapterByLuid` in that slot.
         let enumerate: EnumAdapterByLuid = unsafe { method(factory.0, ENUM_ADAPTER_BY_LUID) };
         let mut adapter = core::ptr::null_mut();
@@ -163,9 +168,8 @@ impl D3d {
         };
         // SAFETY: the factory is live; the IID and out pointer live through the call.
         let hr = unsafe { enumerate(factory.0, l, &IID_IDXGI_ADAPTER, &mut adapter) };
-        let adapter = Com::new(adapter)
-            .filter(|_| hr >= 0)
-            .ok_or(format!("no adapter with LUID {luid:?}: {hr:#x}"))?;
+        let adapter =
+            Com::made(hr, adapter).ok_or(format!("no adapter with LUID {luid:?}: {hr:#x}"))?;
         let (mut device, mut context) = (core::ptr::null_mut(), core::ptr::null_mut());
         // SAFETY: a live adapter (driver type unknown), BGRA support, out pointers that
         // live through the call.
@@ -183,9 +187,7 @@ impl D3d {
                 &mut context,
             )
         };
-        let device = Com::new(device)
-            .filter(|_| hr >= 0)
-            .ok_or(format!("D3D11CreateDevice: {hr:#x}"))?;
+        let device = Com::made(hr, device).ok_or(format!("D3D11CreateDevice: {hr:#x}"))?;
         let context = Com::new(context).ok_or("no context")?;
         let device1 = device
             .query(&IID_ID3D11_DEVICE1)
@@ -214,9 +216,7 @@ impl D3d {
                 &mut texture,
             )
         };
-        let texture = Com::new(texture)
-            .filter(|_| hr >= 0)
-            .ok_or(format!("OpenSharedResourceByName: {hr:#x}"))?;
+        let texture = Com::made(hr, texture).ok_or(format!("OpenSharedResourceByName: {hr:#x}"))?;
         let mutex = texture
             .query(&IID_IDXGI_KEYED_MUTEX)
             .ok_or("no keyed mutex")?;
@@ -250,9 +250,7 @@ impl D3d {
         let mut staging = core::ptr::null_mut();
         // SAFETY: the device is live; `desc` and the out pointer live through the call.
         let hr = unsafe { create(self.device.0, &desc, core::ptr::null(), &mut staging) };
-        let staging = Com::new(staging)
-            .filter(|_| hr >= 0)
-            .ok_or(format!("staging texture: {hr:#x}"))?;
+        let staging = Com::made(hr, staging).ok_or(format!("staging texture: {hr:#x}"))?;
         // SAFETY: an `ID3D11DeviceContext` has `CopyResource` in that slot.
         let copy: CopyResource = unsafe { method(self.context.0, COPY_RESOURCE) };
         // SAFETY: two live textures of the same size and format, on this device.
@@ -579,6 +577,24 @@ pub(super) fn wait_event_calls(r: &mut Report, path: &str) -> Result<(), String>
         d.call(IOCTL_WAIT_EVENT, &[], &mut [0; EVENT_BYTES - 1]),
         Status::BufferTooSmall,
     );
+    r.refused(
+        "wait event, output longer than its limit",
+        d.call(
+            IOCTL_WAIT_EVENT,
+            &[],
+            &mut vec![0; WAIT_EVENT_OUTPUT_MAX + 1],
+        ),
+        Status::InvalidParameter,
+    );
+    r.refused(
+        "cursor shape, output longer than its limit",
+        d.call(
+            IOCTL_CURSOR_SHAPE,
+            &encode(&CursorShapeRequest { monitor: 0, id: 1 }),
+            &mut vec![0; CURSOR_SHAPE_OUTPUT_MAX + 1],
+        ),
+        Status::InvalidParameter,
+    );
     let mut events = Events::bind(&d)?;
     let mut sent = 0;
     for _ in 0..WAIT_EVENT_MAX_PENDING {
@@ -730,6 +746,22 @@ pub(super) fn frames_and_cursor(r: &mut Report, path: &str) -> Result<(), String
     if ring.len() != TEXTURE_RING {
         return Ok(());
     }
+
+    // The mandatory label: another process of the user opens a texture by name, but not
+    // at Low integrity, not even for reading.
+    let name = super::from_wide(&names[0]);
+    let medium = open_in_child(false, adapter_luid, &name);
+    r.check(
+        "a texture opens by name in another process of the user",
+        medium == Ok(OPENED),
+        format!("{medium:?}"),
+    );
+    let low = open_in_child(true, adapter_luid, &name);
+    r.check(
+        "a Low integrity process of the user cannot open a texture, even for reading",
+        low == Ok(DENIED),
+        format!("{low:x?} (0 opened, c0000022 access denied)"),
+    );
 
     // A frame drawn on the monitor arrives in a texture.
     let first = rgb(200, 40, 90);
@@ -958,4 +990,241 @@ fn wait_for_color(
     }
     info(format!("frames: the last pixel read was {last:?}"));
     None
+}
+
+/// Exit codes of `open-texture`: 0 opened, else the `NTSTATUS` of the open by name, or
+/// `OpenSharedResourceByName`'s HRESULT.
+const OPENED: u32 = 0;
+/// `STATUS_ACCESS_DENIED`.
+const DENIED: u32 = 0xC000_0022;
+/// No D3D11 device, or bad arguments.
+const NO_DEVICE: u32 = 5;
+
+/// `prostir-display-test open-texture LOW HIGH NAME`: opens the texture `NAME` by name
+/// for reading (the kernel's access check, `D3DKMTOpenNtHandleFromName`), then on the
+/// GPU of that LUID, read and write, as the program would; the exit code says how it
+/// went.
+pub fn open_texture(low: &str, high: &str, name: &str) -> std::process::ExitCode {
+    let status = open_by_name(name);
+    let code = if status != 0 {
+        status
+    } else {
+        match (low.parse(), high.parse()) {
+            (Ok(low), Ok(high)) => match D3d::on(Luid { low, high }) {
+                Ok(d3d) => match d3d.open(&super::wide(name)) {
+                    Ok(_) => OPENED,
+                    Err(e) => e
+                        .rsplit("0x")
+                        .next()
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .unwrap_or(NO_DEVICE),
+                },
+                Err(_) => NO_DEVICE,
+            },
+            _ => NO_DEVICE,
+        }
+    };
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "a status as the exit code, read back as a u32"
+    )]
+    std::process::exit(code as i32)
+}
+
+/// Opens a texture's NT handle by its `Global\` name for reading only, and closes it;
+/// the `NTSTATUS`. Reading only: without the label's no-read-up, a Low integrity
+/// process would pass, since the default label refuses writing up alone.
+fn open_by_name(name: &str) -> u32 {
+    let Some(rest) = name.strip_prefix("Global\\") else {
+        return NO_DEVICE;
+    };
+    let mut path: Vec<u16> = format!("\\BaseNamedObjects\\{rest}")
+        .encode_utf16()
+        .collect();
+    let bytes = u16::try_from(path.len() * 2).unwrap_or(0);
+    let mut string = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: path.as_mut_ptr(),
+    };
+    let mut attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &mut string,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut open = D3DKMT_OPENNTHANDLEFROMNAME {
+        dwDesiredAccess: 0x8000_0000,
+        pObjAttrib: &mut attributes,
+        hNtHandle: core::ptr::null_mut(),
+    };
+    // SAFETY: the structure, its attributes, the name string and its buffer all live
+    // through the call; DXGI_SHARED_RESOURCE_READ.
+    let status = unsafe { D3DKMTOpenNtHandleFromName(&mut open) };
+    if status >= 0 {
+        drop(Owned(open.hNtHandle));
+    }
+    #[allow(clippy::cast_sign_loss, reason = "an NTSTATUS, read as its bits")]
+    let bits = status as u32;
+    bits
+}
+
+/// Runs `open-texture` in a child process of the same user, at Low integrity if `low`;
+/// its exit code.
+fn open_in_child(low: bool, luid: Luid, name: &str) -> Result<u32, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let args = [
+        "open-texture".to_string(),
+        luid.low.to_string(),
+        luid.high.to_string(),
+        name.to_string(),
+    ];
+    if !low {
+        let status = std::process::Command::new(exe)
+            .args(&args)
+            .status()
+            .map_err(|e| e.to_string())?;
+        return status
+            .code()
+            .and_then(|c| u32::try_from(c).ok())
+            .ok_or("no exit code".to_string());
+    }
+    let token = Token::low()?;
+    let mut line = super::wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpReserved: core::ptr::null_mut(),
+        lpDesktop: core::ptr::null_mut(),
+        lpTitle: core::ptr::null_mut(),
+        dwX: 0,
+        dwY: 0,
+        dwXSize: 0,
+        dwYSize: 0,
+        dwXCountChars: 0,
+        dwYCountChars: 0,
+        dwFillAttribute: 0,
+        dwFlags: 0,
+        wShowWindow: 0,
+        cbReserved2: 0,
+        lpReserved2: core::ptr::null_mut(),
+        hStdInput: core::ptr::null_mut(),
+        hStdOutput: core::ptr::null_mut(),
+        hStdError: core::ptr::null_mut(),
+    };
+    let mut process = PROCESS_INFORMATION {
+        hProcess: core::ptr::null_mut(),
+        hThread: core::ptr::null_mut(),
+        dwProcessId: 0,
+        dwThreadId: 0,
+    };
+    // SAFETY: a primary token of this user, a writable zero-terminated command line,
+    // and the structures, all living through the call.
+    let made = unsafe {
+        CreateProcessAsUserW(
+            token.0,
+            core::ptr::null(),
+            line.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+            CREATE_NO_WINDOW,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            &startup,
+            &mut process,
+        )
+    };
+    if made == 0 {
+        // SAFETY: no arguments.
+        return Err(format!("CreateProcessAsUserW: error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let child = Owned(process.hProcess);
+    drop(Owned(process.hThread));
+    // SAFETY: the child's process handle, open.
+    if unsafe { WaitForSingleObject(child.0, 30_000) } != 0 {
+        // SAFETY: the child's process handle, open.
+        unsafe { TerminateProcess(child.0, 1) };
+        return Err("the child did not end in 30 s".to_string());
+    }
+    let mut code = 0;
+    // SAFETY: the child's process handle, open; `code` lives through the call.
+    if unsafe { GetExitCodeProcess(child.0, &mut code) } == 0 {
+        return Err("no exit code".to_string());
+    }
+    Ok(code)
+}
+
+/// A handle closed when dropped.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a handle this owns, closed once, here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// A primary token of this process's user.
+struct Token(HANDLE);
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        // SAFETY: the token is this one's, closed once, here.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl Token {
+    /// A copy of this process's token at Low integrity.
+    fn low() -> Result<Self, String> {
+        let mut own = core::ptr::null_mut();
+        // SAFETY: this process's pseudo handle; `own` lives through the call.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_FOR_CHILD, &mut own) } == 0 {
+            return Err("OpenProcessToken failed".to_string());
+        }
+        let own = Owned(own);
+        let mut copy = core::ptr::null_mut();
+        // SAFETY: an open token with TOKEN_DUPLICATE; `copy` lives through the call.
+        let duplicated = unsafe {
+            DuplicateTokenEx(
+                own.0,
+                TOKEN_FOR_CHILD,
+                core::ptr::null_mut(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut copy,
+            )
+        };
+        if duplicated == 0 {
+            return Err("DuplicateTokenEx failed".to_string());
+        }
+        let token = Self(copy);
+        let mut sid = LOW_LABEL;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid.as_mut_ptr().cast(),
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        // SAFETY: a token opened with TOKEN_ADJUST_DEFAULT; the label and its SID live
+        // through the call.
+        let set = unsafe {
+            SetTokenInformation(
+                token.0,
+                TOKEN_INTEGRITY_LEVEL,
+                (&raw const label).cast(),
+                (size_of::<TOKEN_MANDATORY_LABEL>() + sid.len()) as u32,
+            )
+        };
+        if set == 0 {
+            return Err("SetTokenInformation failed".to_string());
+        }
+        Ok(token)
+    }
 }

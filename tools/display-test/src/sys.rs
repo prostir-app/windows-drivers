@@ -1,6 +1,7 @@
 //! The few Windows functions and structures the test uses, declared by hand from the
 //! Windows SDK's headers (`cfgmgr32.h`, `fileapi.h`, `ioapiset.h`, `wingdi.h`,
-//! `winuser.h`, `dxgi.h`, `d3d11.h`), so the test needs no dependency.
+//! `winuser.h`, `dxgi.h`, `d3d11.h`, `processthreadsapi.h`, `securitybaseapi.h`), so the
+//! test needs no dependency.
 
 #![allow(
     non_snake_case,
@@ -244,6 +245,102 @@ unsafe extern "system" {
 pub const WAIT_TIMEOUT: u32 = 258;
 pub const ERROR_OPERATION_ABORTED: u32 = 995;
 
+// A child process at Low integrity.
+
+#[repr(C)]
+pub struct STARTUPINFOW {
+    pub cb: u32,
+    pub lpReserved: *mut u16,
+    pub lpDesktop: *mut u16,
+    pub lpTitle: *mut u16,
+    pub dwX: u32,
+    pub dwY: u32,
+    pub dwXSize: u32,
+    pub dwYSize: u32,
+    pub dwXCountChars: u32,
+    pub dwYCountChars: u32,
+    pub dwFillAttribute: u32,
+    pub dwFlags: u32,
+    pub wShowWindow: u16,
+    pub cbReserved2: u16,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: HANDLE,
+    pub hStdOutput: HANDLE,
+    pub hStdError: HANDLE,
+}
+
+#[repr(C)]
+pub struct PROCESS_INFORMATION {
+    pub hProcess: HANDLE,
+    pub hThread: HANDLE,
+    pub dwProcessId: u32,
+    pub dwThreadId: u32,
+}
+
+#[repr(C)]
+pub struct SID_AND_ATTRIBUTES {
+    pub Sid: *mut c_void,
+    pub Attributes: u32,
+}
+
+#[repr(C)]
+pub struct TOKEN_MANDATORY_LABEL {
+    pub Label: SID_AND_ATTRIBUTES,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+    pub fn GetExitCodeProcess(process: HANDLE, code: *mut u32) -> BOOL;
+    pub fn TerminateProcess(process: HANDLE, code: u32) -> BOOL;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
+    pub fn DuplicateTokenEx(
+        existing: HANDLE,
+        access: u32,
+        attributes: *mut c_void,
+        level: i32,
+        kind: i32,
+        token: *mut HANDLE,
+    ) -> BOOL;
+    pub fn SetTokenInformation(
+        token: HANDLE,
+        class: i32,
+        information: *const c_void,
+        length: u32,
+    ) -> BOOL;
+    pub fn CreateProcessAsUserW(
+        token: HANDLE,
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit: BOOL,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup: *const STARTUPINFOW,
+        information: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+}
+
+/// `TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT`.
+pub const TOKEN_FOR_CHILD: u32 = 0x1 | 0x2 | 0x8 | 0x80;
+/// `SecurityImpersonation`.
+pub const SECURITY_IMPERSONATION: i32 = 2;
+/// `TokenPrimary`.
+pub const TOKEN_PRIMARY: i32 = 1;
+/// `TokenIntegrityLevel`.
+pub const TOKEN_INTEGRITY_LEVEL: i32 = 25;
+pub const SE_GROUP_INTEGRITY: u32 = 0x20;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The Low mandatory label, `S-1-16-4096`.
+pub const LOW_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
+
 // Windows and the cursor.
 
 pub type HWND = *mut c_void;
@@ -340,7 +437,36 @@ pub const CURSOR_SHOWING: u32 = 1;
 unsafe extern "system" {
     pub fn CreateSolidBrush(color: u32) -> HANDLE;
     pub fn DeleteObject(object: HANDLE) -> BOOL;
+    /// `d3dkmthk.h`: opens a shared resource's NT handle by name; the access check of
+    /// `OpenSharedResourceByName`, with its `NTSTATUS`.
+    pub fn D3DKMTOpenNtHandleFromName(open: *mut D3DKMT_OPENNTHANDLEFROMNAME) -> i32;
 }
+
+#[repr(C)]
+pub struct UNICODE_STRING {
+    pub Length: u16,
+    pub MaximumLength: u16,
+    pub Buffer: *mut u16,
+}
+
+#[repr(C)]
+pub struct OBJECT_ATTRIBUTES {
+    pub Length: u32,
+    pub RootDirectory: HANDLE,
+    pub ObjectName: *mut UNICODE_STRING,
+    pub Attributes: u32,
+    pub SecurityDescriptor: *mut c_void,
+    pub SecurityQualityOfService: *mut c_void,
+}
+
+#[repr(C)]
+pub struct D3DKMT_OPENNTHANDLEFROMNAME {
+    pub dwDesiredAccess: u32,
+    pub pObjAttrib: *mut OBJECT_ATTRIBUTES,
+    pub hNtHandle: HANDLE,
+}
+
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
 // DXGI and D3D11, called through their vtables (`d3d.rs`).
 

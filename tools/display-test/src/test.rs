@@ -52,6 +52,7 @@ pub fn main() -> ExitCode {
             list();
             Ok(())
         }
+        ["open-texture", low, high, name] => return frames::open_texture(low, high, name),
         ["hold", serial] => serial
             .parse()
             .map_err(|_| "the serial is a number".to_string())
@@ -682,8 +683,10 @@ fn all() -> Result<(), String> {
     );
     let reply = a.version();
     r.check(
-        "version 1.0",
-        reply.is_ok_and(|v| v.interface_major == 1 && v.max_monitors == 16),
+        "version 1.1",
+        reply.is_ok_and(|v| {
+            v.interface_major == 1 && v.interface_minor == 1 && v.max_monitors == 16
+        }),
         format!("{reply:?}"),
     );
     r.refused(
