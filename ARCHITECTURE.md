@@ -246,14 +246,15 @@ test sends `WAIT_EVENT` from a thread that then ends, and checks that the monito
   each state, all behind the fake `Idd`.
 
 **The Windows runners** (`windows-latest`, and `windows-11-arm` for ARM64): build,
-clippy and the tests above. If IddCx loads on the runner (O1), the IOCTL tests install
-the driver with a certificate made on the runner for that run only, then: `VERSION`
-with an equal, older and newer major; add, update, remove; another handle's monitor; bad
-input; `WAIT_EVENT` sent from a thread that then ends; close the handle and check that
-CCD has no target left; end the driver host and check that the interface returns; open
-from a low integrity process, an AppContainer, a restricted token and with a name after
-the interface's path (INTERFACE.md, section 11). Frames only if the runner's basic render adapter gives
-a swap chain.
+clippy and the tests above. IddCx loads on `windows-latest` (O1), so the job installs
+the driver with a certificate made on the runner for that run only and runs
+`prostir-display-test all` (README.md): `VERSION` with an equal, older and newer
+major; add, update, remove; another handle's monitor; bad input; closing a handle and
+ending its process, with CCD checked. Still to add: `WAIT_EVENT` sent from a thread
+that then ends; end the driver host and check that the interface returns; open from a
+low integrity process, an AppContainer, a restricted token and with a name after the
+interface's path (INTERFACE.md, section 11); ARM64. Frames only if the runner's basic
+render adapter gives a swap chain.
 
 **Only a real PC:** frames and the cursor, sleep, hibernation and Modern Standby, a GPU
 reset, fast user switching, a laptop with two GPUs, integrated graphics (Intel, AMD),
@@ -348,6 +349,8 @@ What only a real PC, or a runner, can confirm. Each is checked before the code t
 depends on it is merged.
 
 1. Whether IddCx loads on a CI runner without a real GPU (prostir-app/prostir#158).
+   Seen on `windows-latest` (#3): yes. The test-signed device starts next to Hyper-V
+   Video, and the hardware test passes there, monitors on the desktop included.
 2. Whether IddCx passes the driver's own file object callbacks (`EvtFileCleanup`) and
    the request's file object in `EvtIddCxDeviceIoControl` (prostir-app/prostir#470).
    Seen on a real PC (#3): yes to both. Each handle owns its monitors, and closing a
