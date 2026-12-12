@@ -1,6 +1,6 @@
 //! The control interface: calls from the Prostir program (`prostir-driver-interface`).
 
-use prostir_display_core::{HandleId, Taken};
+use prostir_display_core::{HandleId, Waiting};
 use prostir_driver_interface::display::{
     self as interface, AddReply, AddRequest, CursorShapeRequest, Event, RemoveRequest,
     SetRenderAdapterRequest, UpdateModeReply, UpdateModeRequest, VersionReply, VersionRequest,
@@ -30,6 +30,7 @@ const _: () = {
     assert!(Status::DeviceNotReady.ntstatus() == wdk_sys::STATUS_DEVICE_NOT_READY);
     assert!(Status::Cancelled.ntstatus() == wdk_sys::STATUS_CANCELLED);
     assert!(Status::Unsuccessful.ntstatus() == wdk_sys::STATUS_UNSUCCESSFUL);
+    assert!(Status::Retry.ntstatus() == wdk_sys::STATUS_RETRY);
 };
 
 /// A call on the device interface. IddCx owns the device's queue and passes the calls
@@ -39,13 +40,13 @@ const _: () = {
 pub(crate) extern "C" fn device_io_control(
     device: WDFDEVICE,
     request: WDFREQUEST,
-    _output_length: usize,
+    output_length: usize,
     input_length: usize,
     code: ULONG,
 ) {
     // SAFETY: a callback of the live device.
     let (status, written) = match unsafe { device::driver(device) } {
-        Some(driver) => match dispatch(driver, request, input_length, code) {
+        Some(driver) => match dispatch(driver, request, input_length, output_length, code) {
             Ok(Some(written)) => (STATUS_SUCCESS, written),
             Ok(None) => return,
             Err(status) => (status, 0),
@@ -69,15 +70,23 @@ fn complete(request: WDFREQUEST, status: NTSTATUS, written: usize) {
 }
 
 /// Runs one call; the bytes written into the output buffer, `None` for a call that
-/// waits, or the status it fails with.
+/// waits, or the status it fails with. `output_length` is the output buffer's length,
+/// as WDF gives it.
 fn dispatch(
     driver: &ProstirDriver,
     request: WDFREQUEST,
     input_length: usize,
+    output_length: usize,
     code: ULONG,
 ) -> Result<Option<usize>, NTSTATUS> {
     match code {
-        interface::IOCTL_WAIT_EVENT => wait_event(driver, request),
+        interface::IOCTL_WAIT_EVENT => {
+            // A waiting call's buffer is held in the driver host until it completes.
+            if output_length > interface::WAIT_EVENT_OUTPUT_MAX {
+                return Err(Status::InvalidParameter.ntstatus());
+            }
+            wait_event(driver, request)
+        }
         interface::IOCTL_CURSOR_SHAPE => {
             let asked = read::<CursorShapeRequest>(request)?;
             let handle = handle(request)?;
@@ -119,39 +128,49 @@ pub fn deliver(driver: &ProstirDriver, queue: WDFQUEUE, handle: HandleId) {
     if queue.is_null() {
         return;
     }
-    let file: WDFFILEOBJECT = handle.0 as WDFFILEOBJECT;
-    loop {
+    driver.deliver(&Queue(queue), handle);
+}
+
+/// The driver's manual queue of waiting `WAIT_EVENT` calls.
+struct Queue(WDFQUEUE);
+
+impl Waiting for Queue {
+    type Call = WDFREQUEST;
+
+    fn retrieve(&self, handle: HandleId) -> Option<WDFREQUEST> {
+        let file: WDFFILEOBJECT = handle.0 as WDFFILEOBJECT;
         let mut request: WDFREQUEST = core::ptr::null_mut();
         // SAFETY: the driver's manual queue; the file object is the handle's, compared
         // with the waiting calls' and not used otherwise.
         let status = unsafe {
             call_unsafe_wdf_function_binding!(
                 WdfIoQueueRetrieveRequestByFileObject,
-                queue,
+                self.0,
                 file,
                 &mut request,
             )
         };
-        if !NT_SUCCESS(status) || request.is_null() {
-            return;
+        (NT_SUCCESS(status) && !request.is_null()).then_some(request)
+    }
+
+    fn requeue(&self, call: WDFREQUEST) -> Result<(), WDFREQUEST> {
+        // SAFETY: a request taken from the driver's manual queue by `retrieve`, given
+        // back to it.
+        let status = unsafe { call_unsafe_wdf_function_binding!(WdfRequestRequeue, call) };
+        if NT_SUCCESS(status) {
+            Ok(())
+        } else {
+            Err(call)
         }
-        match driver.take_event(handle) {
-            Taken::Event(event) => match write(request, &event) {
-                Ok(written) => complete(request, STATUS_SUCCESS, written),
-                Err(status) => complete(request, status, 0),
+    }
+
+    fn finish(&self, call: WDFREQUEST, event: Option<&Event>) {
+        match event {
+            Some(event) => match write(call, event) {
+                Ok(written) => complete(call, STATUS_SUCCESS, written),
+                Err(status) => complete(call, status, 0),
             },
-            Taken::Closed => complete(request, STATUS_CANCELLED, 0),
-            Taken::Nothing => {
-                // SAFETY: a request taken from the driver's manual queue just above,
-                // given back to it.
-                let status =
-                    unsafe { call_unsafe_wdf_function_binding!(WdfRequestRequeue, request) };
-                if !NT_SUCCESS(status) {
-                    driver.wait_cancelled(handle);
-                    complete(request, STATUS_CANCELLED, 0);
-                }
-                return;
-            }
+            None => complete(call, STATUS_CANCELLED, 0),
         }
     }
 }

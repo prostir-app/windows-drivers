@@ -24,12 +24,14 @@ use prostir_driver_interface::display::{
     TEXTURE_RING,
 };
 use wdk_sys::windows::{
-    AddAccessAllowedAce, CloseHandle, CreateEventW, InitializeAcl, InitializeSecurityDescriptor,
-    SetEvent, SetSecurityDescriptorDacl, WaitForMultipleObjects, WaitForSingleObject,
+    AddAccessAllowedAce, AddMandatoryAce, CloseHandle, CreateEventW, InitializeAcl,
+    InitializeSecurityDescriptor, SetEvent, SetSecurityDescriptorDacl, SetSecurityDescriptorSacl,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use wdk_sys::{
-    ACL, ACL_REVISION, GENERIC_ALL, GUID, HANDLE, LUID, NT_SUCCESS, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_REVISION, WDFDEVICE, call_unsafe_wdf_function_binding,
+    ACL, ACL_REVISION, GUID, HANDLE, LUID, NT_SUCCESS, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SECURITY_DESCRIPTOR_REVISION, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, WDFDEVICE, call_unsafe_wdf_function_binding,
 };
 
 use crate::device::{self, ProstirDriver};
@@ -65,8 +67,12 @@ const FORMATS_COPIED: [u32; 3] = [FORMAT, 90, 91];
 const BIND: u32 = 0x8 | 0x20;
 /// `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`.
 const MISC: u32 = 0x100 | 0x800;
-/// `DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE`.
+/// `DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE`: what a texture's handle
+/// is made with, and all its security descriptor grants the user.
 const SHARED_ACCESS: u32 = 0x8000_0000 | 1;
+/// The Medium mandatory label, `S-1-16-8192` (`SECURITY_MANDATORY_MEDIUM_RID`): revision
+/// 1, one sub-authority, authority 16.
+const MEDIUM_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
 /// `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
 const SYSTEM_RNG: u32 = 2;
 /// Bytes of a cursor shape of [`CURSOR_MAX_SIDE`] by [`CURSOR_MAX_SIDE`], 32 bits a
@@ -582,6 +588,13 @@ impl Copier {
         if self.failed {
             return Copied::Dropped;
         }
+        // The session gate, before a texture is written: a program of a session that
+        // left the console may still have the textures open. They are closed here, and
+        // a new set is made if the gate opens again.
+        if !driver.may_copy(id) {
+            self.set = None;
+            return Copied::Dropped;
+        }
         let Some(source) = surface.query(&IID_ID3D11_TEXTURE2D) else {
             return Copied::Dropped;
         };
@@ -773,12 +786,16 @@ fn random_name() -> Option<[u16; TEXTURE_NAME_MAX]> {
 }
 
 /// A security descriptor that lets in one user alone: the handle's user, from its
-/// token (INTERFACE.md, section 11).
+/// token, with read and write of the shared resource only, and a Medium mandatory label
+/// that keeps out a process of that user at a lower integrity level, for reading too
+/// (INTERFACE.md, section 11; the owner's decision on #10).
 struct Security {
     descriptor: Box<SECURITY_DESCRIPTOR>,
-    /// The ACL that `descriptor` points to: 8 bytes of header, one ACE of 8 bytes and
+    /// The DACL that `descriptor` points to: 8 bytes of header, one ACE of 8 bytes and
     /// the SID, in `u32` units for its alignment.
-    _acl: Box<[u32; 24]>,
+    _dacl: Box<[u32; 24]>,
+    /// The SACL: 8 bytes of header, the label ACE of 8 bytes and its SID of 12.
+    _sacl: Box<[u32; 8]>,
 }
 
 impl Security {
@@ -786,17 +803,44 @@ impl Security {
         let mut sid = [0u8; SID_MAX];
         sid.get_mut(..user.as_bytes().len())?
             .copy_from_slice(user.as_bytes());
-        let mut acl = Box::new([0u32; 24]);
-        let size = u32::try_from(size_of_val(&*acl)).ok()?;
-        let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+        let mut dacl = Box::new([0u32; 24]);
+        let size = u32::try_from(size_of_val(&*dacl)).ok()?;
+        let dacl_ptr = dacl.as_mut_ptr().cast::<ACL>();
         // SAFETY: a writable, aligned buffer of `size` bytes, made into an empty ACL.
-        if unsafe { InitializeAcl(acl_ptr, size, ACL_REVISION) } == 0 {
+        if unsafe { InitializeAcl(dacl_ptr, size, ACL_REVISION) } == 0 {
             return None;
         }
         // SAFETY: the ACL above, with room for one ACE and a SID of `SID_MAX` bytes; the
         // SID is copied into the ACE.
         if unsafe {
-            AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, sid.as_mut_ptr().cast())
+            AddAccessAllowedAce(
+                dacl_ptr,
+                ACL_REVISION,
+                SHARED_ACCESS,
+                sid.as_mut_ptr().cast(),
+            )
+        } == 0
+        {
+            return None;
+        }
+        let mut label = MEDIUM_LABEL;
+        let mut sacl = Box::new([0u32; 8]);
+        let size = u32::try_from(size_of_val(&*sacl)).ok()?;
+        let sacl_ptr = sacl.as_mut_ptr().cast::<ACL>();
+        // SAFETY: a writable, aligned buffer of `size` bytes, made into an empty ACL.
+        if unsafe { InitializeAcl(sacl_ptr, size, ACL_REVISION) } == 0 {
+            return None;
+        }
+        // SAFETY: the ACL above, with room for the label ACE and its 12-byte SID, which
+        // is copied into the ACE.
+        if unsafe {
+            AddMandatoryAce(
+                sacl_ptr,
+                ACL_REVISION,
+                0,
+                SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+                label.as_mut_ptr().cast(),
+            )
         } == 0
         {
             return None;
@@ -808,14 +852,20 @@ impl Security {
         if unsafe { InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION) } == 0 {
             return None;
         }
-        // SAFETY: the descriptor above, and the ACL, which lives as long as it does (both
-        // in `Self`, boxed so they do not move).
-        if unsafe { SetSecurityDescriptorDacl(pointer, 1, acl_ptr, 0) } == 0 {
+        // SAFETY: the descriptor above, and the DACL, which lives as long as it does
+        // (both in `Self`, boxed so they do not move).
+        if unsafe { SetSecurityDescriptorDacl(pointer, 1, dacl_ptr, 0) } == 0 {
+            return None;
+        }
+        // SAFETY: the descriptor above, and the SACL, which lives as long as it does
+        // (both in `Self`, boxed so they do not move).
+        if unsafe { SetSecurityDescriptorSacl(pointer, 1, sacl_ptr, 0) } == 0 {
             return None;
         }
         Some(Self {
             descriptor,
-            _acl: acl,
+            _dacl: dacl,
+            _sacl: sacl,
         })
     }
 
