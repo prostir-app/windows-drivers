@@ -1,6 +1,6 @@
 //! The few Windows functions and structures the test uses, declared by hand from the
 //! Windows SDK's headers (`cfgmgr32.h`, `fileapi.h`, `ioapiset.h`, `wingdi.h`,
-//! `winuser.h`), so the test needs no dependency.
+//! `winuser.h`, `dxgi.h`, `d3d11.h`), so the test needs no dependency.
 
 #![allow(
     non_snake_case,
@@ -226,6 +226,156 @@ unsafe extern "system" {
     ) -> HANDLE;
     pub fn CloseHandle(handle: HANDLE) -> BOOL;
     pub fn GetLastError() -> u32;
+    pub fn CreateIoCompletionPort(
+        file: HANDLE,
+        existing: HANDLE,
+        key: usize,
+        threads: u32,
+    ) -> HANDLE;
+    pub fn GetQueuedCompletionStatus(
+        port: HANDLE,
+        transferred: *mut u32,
+        key: *mut usize,
+        overlapped: *mut *mut OVERLAPPED,
+        milliseconds: u32,
+    ) -> BOOL;
+}
+
+pub const WAIT_TIMEOUT: u32 = 258;
+pub const ERROR_OPERATION_ABORTED: u32 = 995;
+
+// Windows and the cursor.
+
+pub type HWND = *mut c_void;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_EX_TOPMOST: u32 = 0x8;
+pub const WS_EX_TOOLWINDOW: u32 = 0x80;
+pub const PM_REMOVE: u32 = 1;
+pub const GCLP_HBRBACKGROUND: i32 = -10;
+pub const IDC_ARROW: usize = 32512;
+/// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+pub const PER_MONITOR_AWARE_V2: isize = -4;
+
+pub type WndProc = unsafe extern "system" fn(HWND, u32, usize, isize) -> isize;
+
+#[repr(C)]
+pub struct WNDCLASSEXW {
+    pub cbSize: u32,
+    pub style: u32,
+    pub lpfnWndProc: Option<WndProc>,
+    pub cbClsExtra: i32,
+    pub cbWndExtra: i32,
+    pub hInstance: HANDLE,
+    pub hIcon: HANDLE,
+    pub hCursor: HANDLE,
+    pub hbrBackground: HANDLE,
+    pub lpszMenuName: *const u16,
+    pub lpszClassName: *const u16,
+    pub hIconSm: HANDLE,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: u32,
+    pub wParam: usize,
+    pub lParam: isize,
+    pub time: u32,
+    pub pt: POINT,
+    pub lPrivate: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn RegisterClassExW(class: *const WNDCLASSEXW) -> u16;
+    pub fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: HWND,
+        menu: HANDLE,
+        instance: HANDLE,
+        param: *mut c_void,
+    ) -> HWND;
+    pub fn DestroyWindow(window: HWND) -> BOOL;
+    pub fn DefWindowProcW(window: HWND, message: u32, w: usize, l: isize) -> isize;
+    pub fn PeekMessageW(msg: *mut MSG, window: HWND, min: u32, max: u32, remove: u32) -> BOOL;
+    pub fn TranslateMessage(msg: *const MSG) -> BOOL;
+    pub fn DispatchMessageW(msg: *const MSG) -> isize;
+    pub fn SetCursorPos(x: i32, y: i32) -> BOOL;
+    pub fn GetCursorPos(point: *mut POINT) -> BOOL;
+    pub fn InvalidateRect(window: HWND, rect: *const c_void, erase: BOOL) -> BOOL;
+    pub fn UpdateWindow(window: HWND) -> BOOL;
+    pub fn SetClassLongPtrW(window: HWND, index: i32, value: isize) -> usize;
+    pub fn SetProcessDpiAwarenessContext(context: isize) -> BOOL;
+    pub fn LoadCursorW(instance: HANDLE, name: usize) -> HANDLE;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    pub fn CreateSolidBrush(color: u32) -> HANDLE;
+    pub fn DeleteObject(object: HANDLE) -> BOOL;
+}
+
+// DXGI and D3D11, called through their vtables (`d3d.rs`).
+
+#[link(name = "dxgi")]
+unsafe extern "system" {
+    pub fn CreateDXGIFactory2(flags: u32, iid: *const GUID, factory: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "d3d11")]
+unsafe extern "system" {
+    pub fn D3D11CreateDevice(
+        adapter: *mut c_void,
+        driver_type: i32,
+        software: *mut c_void,
+        flags: u32,
+        feature_levels: *const i32,
+        count: u32,
+        sdk_version: u32,
+        device: *mut *mut c_void,
+        feature_level: *mut i32,
+        context: *mut *mut c_void,
+    ) -> i32;
+}
+
+/// `D3D11_TEXTURE2D_DESC`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct D3D11_TEXTURE2D_DESC {
+    pub Width: u32,
+    pub Height: u32,
+    pub MipLevels: u32,
+    pub ArraySize: u32,
+    pub Format: u32,
+    pub SampleCount: u32,
+    pub SampleQuality: u32,
+    pub Usage: u32,
+    pub BindFlags: u32,
+    pub CPUAccessFlags: u32,
+    pub MiscFlags: u32,
+}
+
+/// `D3D11_MAPPED_SUBRESOURCE`.
+#[repr(C)]
+pub struct D3D11_MAPPED_SUBRESOURCE {
+    pub pData: *mut c_void,
+    pub RowPitch: u32,
+    pub DepthPitch: u32,
 }
 
 #[link(name = "cfgmgr32")]

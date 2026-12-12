@@ -16,6 +16,8 @@ use prostir_driver_interface::{Luid, Message, Status};
 
 use crate::sys::*;
 
+mod frames;
+
 /// Puts every connected monitor on the desktop, extended, as Win+P's Extend does.
 /// The real monitors keep the modes Windows remembers for them.
 fn place() {
@@ -132,6 +134,9 @@ fn interface_paths() -> Result<Vec<String>, String> {
 /// One handle to the driver, opened as INTERFACE.md, section 2, says.
 struct Device(HANDLE);
 
+// SAFETY: a file handle may be used from any thread.
+unsafe impl Sync for Device {}
+
 impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: the handle is ours and closed once.
@@ -182,7 +187,9 @@ impl Device {
             InternalHigh: 0,
             Offset: 0,
             OffsetHigh: 0,
-            hEvent: event,
+            // The low bit keeps the completion off a completion port the handle may be
+            // bound to (`frames.rs`); the call is waited for here.
+            hEvent: (event as usize | 1) as HANDLE,
         };
         let mut written = 0u32;
         // SAFETY: the buffers and `overlapped` live until the call completes, waited for
@@ -938,6 +945,10 @@ fn all() -> Result<(), String> {
 
     // Handle slots; `a` is this user's only handle with a version now.
     handle_slots(&mut r)?;
+
+    // WAIT_EVENT, frames and the cursor (#4).
+    frames::wait_event_calls(&mut r, &path)?;
+    frames::frames_and_cursor(&mut r, &path)?;
 
     // The limit: 16 monitors, all handles together.
     let mut more = Vec::new();
