@@ -265,14 +265,15 @@ fn one_user_gets_at_most_max_handles_per_user() {
     d.close(HandleId(0));
     d.version(HandleId(per_user), true, &v1(), Some(ME))
         .unwrap();
-    // Calls whose caller could not be read share one bucket.
-    for h in 200..200 + per_user {
-        d.version(HandleId(h), true, &v1(), None).unwrap();
+    // A caller that could not be read gets no state, so takes no slot.
+    for h in 200..200 + MAX_HANDLES as usize {
+        assert_eq!(d.version(HandleId(h), true, &v1(), None), Ok(()));
     }
     assert_eq!(
-        d.version(HandleId(300), true, &v1(), None),
-        Err(Status::QuotaExceeded)
+        d.add(HandleId(200), None, &add(1)),
+        Err(Status::InvalidDeviceState)
     );
+    assert_eq!(lock(&d.table).handles.len(), per_user + 1);
 }
 
 #[test]
@@ -488,12 +489,12 @@ fn the_session_gate() {
         Err(Status::AccessDenied)
     );
     assert_eq!(d.add(A, None, &add(1)), Err(Status::AccessDenied));
-    // A handle whose caller could not be read.
+    // A handle whose caller could not be read has no state.
     let unknown = HandleId(0xE);
     d.version(unknown, true, &v1(), None).unwrap();
     assert_eq!(
         d.add(unknown, Some(&ME), &add(1)),
-        Err(Status::AccessDenied)
+        Err(Status::InvalidDeviceState)
     );
     // The session left the console.
     let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
@@ -637,8 +638,7 @@ fn every_monitor_lists_its_timing_first_and_a_short_list() {
             worst = worst.max(off * 100_000 / refresh_mhz);
         }
     }
-    // In thousandths of a percent: at most 0.15 %, for 640x480 at 23.976 Hz, whose
-    // pixel clock has the fewest steps.
+    // In thousandths of a percent (`the_refresh_rate_read_back_is_close` sweeps them).
     assert!(worst <= 150, "{worst}");
 }
 
@@ -897,7 +897,7 @@ fn set_render_adapter_with_the_adapter_started() {
         luid: Luid::default(),
     };
     d.set_render_adapter(A, Some(&ME), &none).unwrap();
-    d.adapter_stopped();
+    assert!(d.adapter_stopped());
     d.adapter_started(2);
     assert_eq!(calls(&d), [Call::Render(1, Luid::default())]);
 }
@@ -908,7 +908,7 @@ fn an_adapter_restart_makes_the_monitors_again() {
     let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
     let b = d.add(B, Some(&ME), &add(17)).unwrap().monitor;
     calls(&d);
-    d.adapter_stopped();
+    assert!(d.adapter_stopped());
     assert_eq!(d.add(A, Some(&ME), &add(2)), Err(Status::DeviceNotReady));
     let update = UpdateModeRequest {
         monitor: a,
@@ -952,7 +952,7 @@ fn a_monitor_removed_while_the_adapter_is_stopped() {
     let d = driver();
     let a = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
     calls(&d);
-    d.adapter_stopped();
+    assert!(d.adapter_stopped());
     // Its IddCx object went with the adapter: nothing to depart.
     assert_eq!(d.remove(A, &RemoveRequest { monitor: a }), Ok(()));
     d.adapter_started(2);
@@ -964,7 +964,7 @@ fn a_monitor_removed_while_the_adapter_is_stopped() {
 fn a_monitor_that_cannot_be_made_again_is_dropped() {
     let d = driver();
     d.add(A, Some(&ME), &add(1)).unwrap();
-    d.adapter_stopped();
+    assert!(d.adapter_stopped());
     *d.idd().refuse.lock().unwrap() = true;
     d.adapter_started(2);
     assert_eq!(count(&d), 0);
@@ -1105,7 +1105,7 @@ fn the_adapter_stops_after_the_calls_in_flight() {
         "D0Exit returned while IddCx was called"
     );
     go_tx.send(()).unwrap();
-    stopper.join().unwrap();
+    assert!(stopper.join().unwrap(), "D0Exit waited for the call");
     // The monitor was made on the adapter that stopped: nothing to depart.
     assert_eq!(adder.join().unwrap(), Err(Status::DeviceNotReady));
     assert!(matches!(calls(&d).as_slice(), [Call::Create { .. }]));
@@ -1131,4 +1131,190 @@ fn update_mode_to_the_same_mode_does_nothing() {
         Ok((UPDATE_IN_PLACE, 0x100 + id))
     );
     assert!(calls(&d).is_empty());
+}
+
+/// Runs `f` on another thread and waits up to 5 s for it: a hang fails the test
+/// instead of stopping it.
+fn within_5_s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = channel();
+    thread::spawn(move || tx.send(f()).unwrap());
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("hung: a lock was taken twice")
+}
+
+fn in_flight(d: &Driver<Fake>) -> usize {
+    lock(&d.table).in_flight
+}
+
+#[test]
+fn a_handle_closed_between_the_two_table_locks_of_add() {
+    let d = Arc::new(driver());
+    // The handle's cleanup marks the monitor orphan after the first lock and before
+    // the second.
+    *lock(&d.between_add) = Some(|d, _| d.cleanup(A));
+    let added = {
+        let d = Arc::clone(&d);
+        within_5_s(move || d.add(A, Some(&ME), &add(1)))
+    };
+    assert_eq!(added, Err(Status::Cancelled));
+    *lock(&d.between_add) = None;
+    // The table is free, nothing is in flight, and nothing reached Windows.
+    assert_eq!(count(&d), 0);
+    assert_eq!(in_flight(&d), 0);
+    assert!(calls(&d).is_empty());
+    // The adapter stopping between them is refused the same way.
+    *lock(&d.between_add) = Some(|d, _| assert!(d.adapter_stopped()));
+    let d2 = Arc::clone(&d);
+    assert_eq!(
+        within_5_s(move || d2.add(B, Some(&ME), &add(2))),
+        Err(Status::DeviceNotReady)
+    );
+    assert_eq!((count(&d), in_flight(&d)), (0, 0));
+}
+
+/// A monitor of `A` whose made-again `UPDATE_MODE` (to 2000x1000, not listed) is
+/// paused inside `create_monitor`; returns the update's thread and its go signal.
+fn paused_update(
+    d: &Arc<Driver<Fake>>,
+) -> (
+    u32,
+    thread::JoinHandle<Result<UpdateModeReply, Status>>,
+    Sender<()>,
+) {
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    calls(d);
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    *d.idd().pause.lock().unwrap() = Some((started_tx, go_rx));
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 2000,
+        height: 1000,
+        refresh_mhz: 60_000,
+    };
+    let updater = {
+        let d = Arc::clone(d);
+        thread::spawn(move || d.update_mode(A, Some(&ME), &update))
+    };
+    started_rx.recv().unwrap();
+    // Made again: departed, the new one being made, one call in flight.
+    assert_eq!(in_flight(d), 1);
+    (id, updater, go_tx)
+}
+
+#[test]
+fn remove_during_a_made_again_update_mode() {
+    let d = Arc::new(driver());
+    let (id, updater, go) = paused_update(&d);
+    let remover = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.remove(A, &RemoveRequest { monitor: id }))
+    };
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !remover.is_finished(),
+        "REMOVE waits for the monitor's lock"
+    );
+    go.send(()).unwrap();
+    assert_eq!(
+        updater.join().unwrap().map(|r| r.outcome),
+        Ok(UPDATE_MADE_AGAIN)
+    );
+    assert_eq!(remover.join().unwrap(), Ok(()));
+    // The new monitor departs; nothing is left, nothing in flight.
+    let c = calls(&d);
+    assert!(
+        matches!(
+            c.as_slice(),
+            [Call::Depart(1001), Call::Create { .. }, Call::Depart(1001)]
+        ),
+        "{c:?}"
+    );
+    assert_eq!((count(&d), in_flight(&d)), (0, 0));
+}
+
+#[test]
+fn cleanup_during_a_made_again_update_mode() {
+    let d = Arc::new(driver());
+    let (_, updater, go) = paused_update(&d);
+    let cleaner = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.cleanup(A))
+    };
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !cleaner.is_finished(),
+        "cleanup waits for the monitor's lock"
+    );
+    go.send(()).unwrap();
+    assert!(updater.join().unwrap().is_ok());
+    cleaner.join().unwrap();
+    let c = calls(&d);
+    assert!(
+        matches!(
+            c.as_slice(),
+            [Call::Depart(1001), Call::Create { .. }, Call::Depart(1001)]
+        ),
+        "{c:?}"
+    );
+    assert_eq!((count(&d), in_flight(&d)), (0, 0));
+}
+
+#[test]
+fn the_adapter_stops_during_a_made_again_update_mode() {
+    let d = Arc::new(driver());
+    let (_, updater, go) = paused_update(&d);
+    let stopper = {
+        let d = Arc::clone(&d);
+        thread::spawn(move || d.adapter_stopped())
+    };
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !stopper.is_finished(),
+        "D0Exit waits for the call in flight"
+    );
+    go.send(()).unwrap();
+    assert!(stopper.join().unwrap());
+    let _ = updater.join().unwrap();
+    assert_eq!(in_flight(&d), 0);
+}
+
+#[test]
+fn the_refresh_rate_read_back_is_close() {
+    // Every size, at refresh rates over the whole allowed range: how far each listed
+    // timing's rate is from the one asked for, in thousandths of a percent. The fewer
+    // steps the monitor's own pixel clock has (small and slow modes), the further.
+    let mut sizes = SIZES.to_vec();
+    sizes.push((1234, 778));
+    // (from this rate, at most this far): INTERFACE.md, section 5, "UPDATE_MODE".
+    let bounds = [(1_000, 3_000), (10_000, 400), (30_000, 150), (50_000, 100)];
+    let mut worst = [0; 4];
+    for refresh_mhz in (1_000..=500_000)
+        .step_by(997)
+        .chain([1_000, 10_000, 30_000])
+    {
+        for &(width, height) in &sizes {
+            let mode = Mode {
+                width,
+                height,
+                refresh_mhz,
+            };
+            let Ok(own) = Timing::for_mode(mode) else {
+                continue;
+            };
+            for t in listed_timings(own) {
+                let off = u64::from(refresh_mhz.abs_diff(super::refresh_mhz(&t).unwrap()))
+                    * 100_000
+                    / u64::from(refresh_mhz);
+                for (k, &(from, _)) in bounds.iter().enumerate() {
+                    if refresh_mhz >= from {
+                        worst[k] = worst[k].max(off);
+                    }
+                }
+            }
+        }
+    }
+    for (&(from, bound), worst) in bounds.iter().zip(worst) {
+        assert!(worst <= bound, "from {from} mHz: {worst} over {bound}");
+    }
 }

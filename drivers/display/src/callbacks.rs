@@ -46,6 +46,10 @@ const fn wide<const N: usize>(text: &str) -> [u16; N] {
 /// What Windows shows about the adapter's "end point" in its diagnostics.
 static NAME: [u16; 16] = wide("Prostir Display");
 static MANUFACTURER: [u16; 8] = wide("Prostir");
+/// What D0Exit logs when [`prostir_display_core::STOP_WAIT`] runs out; zero-terminated
+/// (`wide` leaves the last element 0).
+static STOP_LOG: [u16; 96] =
+    wide("Prostir Display: D0Exit stopped waiting for calls into IddCx (O19)\n");
 
 /// `EvtDeviceD0Entry`: the device is on; start the adapter
 /// (`IddCxAdapterInitAsync`). It finishes in [`adapter_init_finished`]. Called again
@@ -108,12 +112,20 @@ pub(crate) extern "C" fn d0_entry(
     STATUS_SUCCESS
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OutputDebugStringW(text: *const u16);
+}
+
 /// `EvtDeviceD0Exit`: the device powers down (sleep); Windows takes the monitors with
 /// the adapter.
 pub(crate) extern "C" fn d0_exit(device: WDFDEVICE, _target: WDF_POWER_DEVICE_STATE) -> NTSTATUS {
     // SAFETY: a callback of the live device.
-    if let Some(driver) = unsafe { device::driver(device) } {
-        driver.adapter_stopped();
+    if let Some(driver) = unsafe { device::driver(device) }
+        && !driver.adapter_stopped()
+    {
+        // SAFETY: a zero-terminated UTF-16 string that lives for the whole program.
+        unsafe { OutputDebugStringW(STOP_LOG.as_ptr()) };
     }
     STATUS_SUCCESS
 }

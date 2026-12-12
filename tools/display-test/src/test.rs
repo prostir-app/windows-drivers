@@ -722,6 +722,42 @@ fn all() -> Result<(), String> {
         );
     }
 
+    // A VERSION refused for its output buffer fixes nothing: a newer major with 16
+    // bytes of output, then 1.0, and ADD works.
+    let fresh = Device::open_path(&path)?;
+    r.refused(
+        "version, newer major, output of 16 bytes",
+        fresh.call(
+            IOCTL_VERSION,
+            &encode(&VersionRequest {
+                interface_major: INTERFACE_MAJOR + 1,
+                interface_minor: 0,
+            }),
+            &mut [0; 16],
+        ),
+        Status::BufferTooSmall,
+    );
+    let v = fresh.version();
+    r.check(
+        "version 1.0 after a refused one",
+        v.is_ok_and(|v| v.interface_major == INTERFACE_MAJOR),
+        format!("{v:?}"),
+    );
+    let added = fresh.add(&request(9103, 1920, 1080, 60_000, "x"));
+    r.check(
+        "version 1.0 after a refused one, then ADD",
+        added.is_ok(),
+        format!("{added:?}"),
+    );
+    if let Ok(added) = added {
+        r.check(
+            "version 1.0 after a refused one, REMOVE",
+            fresh.remove(added.monitor).is_ok(),
+            "",
+        );
+    }
+    drop(fresh);
+
     // ADD, and what Windows shows.
     let first = a.add(&request(9001, 1920, 1080, 60_000, "Prostir Test"));
     r.check(

@@ -297,7 +297,7 @@ major version: the interface GUID, the code of `VERSION`, the first 8 bytes of
 - The interface has a major and a minor version (`display::INTERFACE_MAJOR`,
   `display::INTERFACE_MINOR`). This document is 1.0.
 - Every addition raises the minor: a field, a call, a flag, a feature bit, an event kind,
-  a reason or an error a call may give.
+  a reason, an outcome or an error a call may give.
 - A change that the append rule cannot carry raises the major and sets the minor to 0:
   removing, moving or changing the meaning of a field, a code or a value, a new meaning
   for zero, or a new requirement on an old call.
@@ -320,13 +320,14 @@ that only wants the driver's version (the repair check) MAY use it.
 | Case | Driver | Program |
 |---|---|---|
 | Same major, same minor | Full behaviour. | Full behaviour. |
-| Same major, driver's minor newer | Behaves as the handle's minor: it MUST NOT send an event kind, a reason, a field or a feature bit newer than the handle's minor. New behaviour is opt-in per handle. | Works as usual. |
+| Same major, driver's minor newer | Behaves as the handle's minor: it MUST NOT send an event kind, a reason, an outcome, a field or a feature bit newer than the handle's minor. New behaviour is opt-in per handle. | Works as usual. |
 | Same major, program's minor newer | Reads the program's longer structures by the append rule. | MUST NOT use a call or flag newer than the driver's minor, and MUST work with what the driver offers (`features`, `minor`). Fields the driver does not send read as zero. |
 | Driver's major older | Answers `VERSION` only. | Shows no virtual monitors, says "update the driver" and offers the update (physical screens keep working). |
 | Driver's major newer | Answers `VERSION` only. | Shows no virtual monitors and says "update Prostir". |
 
 Even within its minor, the program MUST skip an event kind it does not know (it reads
-`size` and `kind` and goes on) and MUST ignore feature bits it does not know.
+`size` and `kind` and goes on), MUST ignore feature bits it does not know, and MUST treat
+an `UpdateModeReply::outcome` it does not know as `UPDATE_MADE_AGAIN`.
 
 ### Releases
 
@@ -357,8 +358,8 @@ Input: `VersionRequest`, or none. Output: `VersionReply`, at least 32 bytes.
 - A handle opened for writing gets its state at its first successful
   `VersionRequest`. When 64 handles (`MAX_HANDLES`) already have one, or 8
   (`MAX_HANDLES_PER_USER`) of the caller's user, that `VERSION` gets
-  `STATUS_QUOTA_EXCEEDED`. A handle opened for reading only gets the reply and no state
-  (section 11).
+  `STATUS_QUOTA_EXCEEDED`. A handle opened for reading only, or whose caller the driver
+  cannot read (section 11), gets the reply and no state.
 
 ### ADD
 
@@ -409,13 +410,15 @@ list only then. So the change is one of two, and the reply's `outcome` says whic
   changed the mode in place: the monitor keeps its target, its place on the desktop and
   its windows. Windows may keep the desktop's old size, scaled to the new mode, until
   the program sets the size through CCD (seen for a larger size on a real PC, and for
-  a smaller one too on the CI runner). The refresh rate is
-  the monitor's, read back from its EDID timing: it may differ from the one asked for by
-  up to 0.15 %, much less for usual modes.
+  a smaller one too on the CI runner). The refresh rate is the monitor's, read back
+  from its EDID timing: it may differ from the one asked for by up to 0.1 % from 50 Hz,
+  0.15 % from 30 Hz, 0.4 % from 10 Hz, and 3 % below 10 Hz (the slower and smaller the
+  monitor's own mode, the further).
 - `UPDATE_MADE_AGAIN`: any other mode. The monitor left Windows and came back with the
-  new mode and the same id, serial, connector and target, so Windows may have moved its
-  windows, and it may come back off the desktop. The program places it again through
-  CCD with `adapter_luid` and `target_id`. Its listed sizes are now at the new refresh
+  new mode and the same id, serial and connector index, so Windows may have moved its
+  windows, and it may come back off the desktop. Windows gave it the same target on a
+  real PC and on the CI runner; that is Windows' choice, not a promise: the program places it
+  again through CCD with the reply's `adapter_luid` and `target_id`. Its listed sizes are now at the new refresh
   rate.
 
 The id and serial always stay; the place and the windows stay only when the reply says
@@ -663,7 +666,8 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
 - **Input.** Every length is checked against the buffer before a byte is read, every
   field against its range, and the name byte by byte. Nothing is allocated from a size
   the program sent.
-- **Denial of service.** Only a handle opened for writing gets state, made at its first
+- **Denial of service.** Only a handle opened for writing, whose caller the driver can
+  read, gets state, made at its first
   `VersionRequest`: at most 64 such handles in all, and 8 of one user (the user read
   from the token, as above). Windows itself refuses every call but `VERSION` on a handle
   without write access, by the access bits of the codes. So a low integrity process
@@ -684,7 +688,9 @@ which it could already capture. An administrator can do anything on the PC.
 ## 12. Versions of this document
 
 - 1.0 (not released yet): the first version. Amended before release: only a handle
-  opened for writing gets state, and one user gets at most 8 (`MAX_HANDLES_PER_USER`);
+  opened for writing, whose caller the driver can read, gets state, and one user gets at
+  most 8 (`MAX_HANDLES_PER_USER`); an unknown `UpdateModeReply::outcome` reads as
+  `UPDATE_MADE_AGAIN`;
   `UPDATE_MODE` answers `UpdateModeReply`, which says whether the mode changed in place
   or the monitor was made again, and the monitor keeps its place only in place.
 

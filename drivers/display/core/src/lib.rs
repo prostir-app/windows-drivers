@@ -190,7 +190,14 @@ pub struct Driver<I: Idd> {
     table: Mutex<Table<I::Adapter, I::Monitor>>,
     /// Signalled when the last call in flight ends (`Table::in_flight`).
     idle: Condvar,
+    /// Tests only: runs between `ADD`'s two table locks, to reach that window.
+    #[cfg(test)]
+    between_add: Mutex<Option<BetweenAdd<I>>>,
 }
+
+/// [`Driver::between_add`]: given the driver and the new monitor's id.
+#[cfg(test)]
+type BetweenAdd<I> = fn(&Driver<I>, u32);
 
 /// A call into [`Idd`] on the running adapter: while one exists,
 /// [`Driver::adapter_stopped`] waits.
@@ -333,6 +340,8 @@ impl<I: Idd> Driver<I> {
                 in_flight: 0,
             }),
             idle: Condvar::new(),
+            #[cfg(test)]
+            between_add: Mutex::new(None),
         }
     }
 
@@ -373,8 +382,8 @@ impl<I: Idd> Driver<I> {
 
     /// `VERSION` with a [`VersionRequest`]: the first one on a handle opened for
     /// writing fixes the handle's version and records its caller; later ones change
-    /// nothing. A handle opened for reading only gets no state: it can make no other
-    /// call. The reply is the same either way.
+    /// nothing. A handle opened for reading only, or whose caller cannot be read, gets
+    /// no state: it can make no other call. The reply is the same either way.
     ///
     /// # Errors
     ///
@@ -388,14 +397,18 @@ impl<I: Idd> Driver<I> {
         caller: Option<Caller>,
     ) -> Result<(), Status> {
         let mut t = lock(&self.table);
-        if !writer || t.handles.contains_key(&handle) {
+        // A caller the driver could not read could pass no session gate, and would
+        // share one user's limit with every other such caller: it gets no state.
+        let Some(user) = caller.as_ref().map(|c| c.user).filter(|_| writer) else {
+            return Ok(());
+        };
+        if t.handles.contains_key(&handle) {
             return Ok(());
         }
-        let user = caller.as_ref().map(|c| c.user);
         let users = t
             .handles
             .values()
-            .filter(|h| h.caller.as_ref().map(|c| c.user) == user)
+            .filter(|h| h.caller.as_ref().map(|c| c.user) == Some(user))
             .count();
         if t.handles.len() >= MAX_HANDLES as usize || users >= MAX_HANDLES_PER_USER as usize {
             return Err(Status::QuotaExceeded);
@@ -475,21 +488,24 @@ impl<I: Idd> Driver<I> {
             (id, connector, edid, generation, cell)
         };
 
+        #[cfg(test)]
+        if let Some(between) = *lock(&self.between_add) {
+            between(self, id);
+        }
         let mut slot = lock(&cell);
         let (adapter, flight) = {
             let mut t = lock(&self.table);
-            let orphan = t.entry(id).is_none_or(|e| e.orphan);
-            match (orphan, self.begin(&mut t, generation)) {
-                (false, Some(started)) => started,
-                (orphan, _) => {
-                    t.monitors.retain(|e| e.id != id);
-                    return Err(if orphan {
-                        Status::Cancelled
-                    } else {
-                        Status::DeviceNotReady
-                    });
-                }
+            // Checked before `begin`: an `InFlight` dropped while `t` is held would lock
+            // the table again on this thread.
+            if t.entry(id).is_none_or(|e| e.orphan) {
+                t.monitors.retain(|e| e.id != id);
+                return Err(Status::Cancelled);
             }
+            let Some(started) = self.begin(&mut t, generation) else {
+                t.monitors.retain(|e| e.id != id);
+                return Err(Status::DeviceNotReady);
+            };
+            started
         };
         let made = self.idd.create_monitor(
             adapter,
@@ -856,14 +872,19 @@ impl<I: Idd> Driver<I> {
 
     /// The adapter stopped (`EvtDeviceD0Exit`): its monitors are gone from Windows, and
     /// the table keeps them to make again when it starts. Returns once every call into
-    /// Windows that started before has ended, since Windows destroys the adapter after.
-    pub fn adapter_stopped(&self) {
+    /// Windows that started before has ended, since Windows destroys the adapter after,
+    /// or after [`STOP_WAIT`]; then it returns `false` and the caller logs it. A call
+    /// into IddCx that never returns would otherwise hold the device in D0Exit for good
+    /// (ARCHITECTURE.md, O19).
+    #[must_use]
+    pub fn adapter_stopped(&self) -> bool {
         let mut t = lock(&self.table);
         t.adapter = None;
-        let _idle = self
+        let (_idle, waited) = self
             .idle
-            .wait_while(t, |t| t.in_flight > 0)
+            .wait_timeout_while(t, STOP_WAIT, |t| t.in_flight > 0)
             .unwrap_or_else(PoisonError::into_inner);
+        !waited.timed_out()
     }
 
     /// A handle is closed for good (`EvtFileClose`, after every call on it ended): as
@@ -872,6 +893,11 @@ impl<I: Idd> Driver<I> {
         self.cleanup(handle);
     }
 }
+
+/// How long [`Driver::adapter_stopped`] waits for calls into Windows to end: far
+/// longer than a call into IddCx should take, and short enough not to hold sleep up
+/// for long. Not measured yet (O19).
+pub const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The sizes every monitor lists to Windows besides its own, at its own refresh rate,
 /// so that `UPDATE_MODE` to one of them changes the mode in place (ARCHITECTURE.md,

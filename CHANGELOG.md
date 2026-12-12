@@ -14,8 +14,8 @@ speaks (INTERFACE.md).
   removed when that handle closes, up to 16. Windows shows each with the name and mode
   asked for. Frames and the cursor are not handed over yet.
 - `prostir-display-test`, the manual hardware test of the driver.
-- Control interface 1.0, amended before release: only a handle opened for writing gets
-  state, and one user gets at most 8 (`MAX_HANDLES_PER_USER`).
+- Control interface 1.0, amended before release: only a handle opened for writing, whose
+  caller is known, gets state, and one user gets at most 8 (`MAX_HANDLES_PER_USER`).
 - Control interface 1.0, amended before release: `UPDATE_MODE` answers
   `UpdateModeReply`. A monitor lists its own mode and 43 other sizes; a listed size
   changes in place, any other mode makes the monitor again, and the reply says which.

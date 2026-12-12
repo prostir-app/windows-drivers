@@ -62,7 +62,7 @@ the drivers share with the program.
 |---|---|---|
 | The adapter: started or not, its `IDDCX_ADAPTER`, its LUID | `core::Table`, in the WDF device context | `EvtDeviceD0Entry`, `EvtIddCxAdapterInitFinished`, `EvtDeviceD0Exit` |
 | Monitors: id, owning handle, serial, mode, name, flags, `ConnectorIndex`, `IDDCX_MONITOR`, CCD ids | `core::Table` | The IOCTL dispatch (`ADD`, `UPDATE_MODE`, `REMOVE`), handle cleanup, the session gate, adapter restart |
-| Handles: version and minor, user and session (from the first `VersionRequest`), pending `WAIT_EVENT` calls; only handles opened for writing, at most 64 and 8 per user | `core::Table`, keyed by `WDFFILEOBJECT` | The IOCTL dispatch, handle cleanup and close |
+| Handles: version and minor, user and session (from the first `VersionRequest`), pending `WAIT_EVENT` calls; only handles opened for writing whose caller was read, at most 64 and 8 per user | `core::Table`, keyed by `WDFFILEOBJECT` | The IOCTL dispatch, handle cleanup and close |
 | Whether a handle was opened for writing | The `WDFFILEOBJECT`'s context, set by `EvtDeviceFileCreate` from the create request's desired access | Written once, before any call on the handle |
 | Render GPU preference | `core::Table` | `SET_RENDER_ADAPTER` |
 | A handle's undelivered events | `core::Events`, one per handle | Frame threads and the table write; `WAIT_EVENT` and cleanup read |
@@ -94,7 +94,7 @@ convention (`__stdcall` exists only on 32-bit x86). `DriverEntry`, exported by n
 | `DriverEntry`, `EvtDriverDeviceAdd` | WDF, once | Device, file object callbacks, IddCx config, device interface. | Short work only. |
 | `EvtDeviceD0Entry` | WDF power | `IddCxAdapterInitAsync` with `MaxMonitorsSupported` = 16. | No. |
 | `EvtIddCxAdapterInitFinished` | IddCx | Marks the adapter started; after a restart, makes the open handles' monitors again. | No. |
-| `EvtDeviceD0Exit` | WDF power | Marks the adapter stopped, then waits for the calls into IddCx already running (`core`'s count of calls in flight): Windows destroys the adapter and its monitors after it returns. Each such call checks under the table lock that its adapter still runs. | Only for those calls. |
+| `EvtDeviceD0Exit` | WDF power | Marks the adapter stopped, then waits for the calls into IddCx already running (`core`'s count of calls in flight): Windows destroys the adapter and its monitors after it returns. Each such call checks under the table lock that its adapter still runs. | Only for those calls, at most 10 s (`core::STOP_WAIT`, O19). |
 | `EvtIddCxDeviceIoControl` | IddCx's queue | Validates and runs a call, or parks a `WAIT_EVENT`. | No: it completes or parks the request and returns. Whether IddCx calls it in parallel is To check (O4). |
 | `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given: the detailed timing, or for a mode the detailed timing cannot hold the DisplayID block. | No; it needs no lock. |
 | `EvtIddCxMonitorGetDefaultDescriptionModes` | IddCx | None: every monitor has an EDID. | No. |
@@ -135,8 +135,9 @@ never panics (section 9).
    to a listed size at the same refresh rate calls `IddCxMonitorUpdateModes` with that
    size's listed timing: the mode changes in place, and the reply says
    `UPDATE_IN_PLACE`. Any other mode departs the monitor and makes it again with the new
-   EDID and the same id, serial, `ConnectorIndex` and container id: the target id
-   stays, Windows may move its windows, and the reply says `UPDATE_MADE_AGAIN`. If
+   EDID and the same id, serial, `ConnectorIndex` and container id: Windows gave it the
+   same target id on a real PC and the runner (its choice, not promised), may move its
+   windows, and the reply says `UPDATE_MADE_AGAIN`. If
    Windows refuses the new mode, the old one is made again and the call fails; if that
    fails too, the monitor is gone (`Gone` with `GONE_FAILED`, #4).
 8. **REMOVE.** `REMOVE`, handle cleanup, the session gate or a failure calls
@@ -176,8 +177,9 @@ and portrait 9:16 and 10:16. A size that has no timing at the refresh rate is le
 timing (`core::listed_timings`): the refresh rate is read back from it, and each size
 gets the CVT-RB v2 timing at that rate. `UPDATE_MODE` takes the size's timing from the
 same function, so the mode it gives `IddCxMonitorUpdateModes` is always one Windows was
-given. The rate read back may differ from the one asked for by up to 0.15 % (640 x 480
-at 23.976 Hz), much less for usual modes.
+given. The rate read back may differ from the one asked for, the more so the slower and
+smaller the monitor's own mode: at most 0.1 % from 50 Hz, 0.15 % from 30 Hz, 0.4 % from
+10 Hz, and 3 % below (a test sweeps every size from 1 to 500 Hz).
 
 ### ConnectorIndex
 
@@ -435,6 +437,8 @@ depends on it is merged.
     running then (`IddCxMonitorCreate`, `IddCxMonitorDeparture`) returns, so that
     `EvtDeviceD0Exit`'s wait ends. Not seen yet: a device restart with a handle open is
     vetoed (Windows asks for a reboot), so only sleep reaches `D0Exit` with monitors.
+    Until then the wait is bounded (`core::STOP_WAIT`, 10 s), and when it runs out the
+    driver writes a debug message (`OutputDebugString`) and lets the device go.
 20. Whether `EvtDeviceFileCreate`'s request gives the desired access under UMDF. Seen on
     a real PC (#3): yes; a handle opened with `GENERIC_READ` only gets no state, and
     Windows refuses its `ADD` with `ERROR_ACCESS_DENIED`.
