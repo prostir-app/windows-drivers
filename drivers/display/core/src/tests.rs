@@ -19,7 +19,6 @@ enum Call {
         connector: u32,
         mode: Mode,
     },
-    Update(u32, Mode),
     Depart(u32),
     Render(u32, Luid),
 }
@@ -31,6 +30,8 @@ struct Fake {
     calls: Mutex<Vec<Call>>,
     console: Mutex<Option<u32>>,
     refuse: Mutex<bool>,
+    /// A mode `create_monitor` refuses.
+    refuse_mode: Mutex<Option<Mode>>,
     /// When set, `create_monitor` says it started, then waits to be let go.
     pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
@@ -58,7 +59,7 @@ impl Idd for Fake {
             connector: m.connector,
             mode: m.mode,
         });
-        if *self.refuse.lock().unwrap() {
+        if *self.refuse.lock().unwrap() || *self.refuse_mode.lock().unwrap() == Some(m.mode) {
             return Err(Status::Unsuccessful);
         }
         Ok(Arrival {
@@ -66,11 +67,6 @@ impl Idd for Fake {
             adapter_luid: LUID,
             target_id: 0x100 + m.id,
         })
-    }
-
-    fn update_mode(&self, monitor: u32, mode: Mode) -> Result<(), Status> {
-        self.calls.lock().unwrap().push(Call::Update(monitor, mode));
-        Ok(())
     }
 
     fn depart(&self, monitor: u32) {
@@ -508,7 +504,20 @@ fn update_mode_keeps_the_monitor() {
         refresh_mhz: mode.refresh_mhz,
     };
     d.update_mode(A, Some(&ME), &update).unwrap();
-    assert_eq!(calls(&d), [Call::Update(1001, mode)]);
+    // It leaves and comes back with the new EDID, the same id, serial and connector.
+    assert_eq!(
+        calls(&d),
+        [
+            Call::Depart(1001),
+            Call::Create {
+                adapter: 1,
+                id,
+                serial: 1,
+                connector: 1,
+                mode,
+            }
+        ]
+    );
     let t = lock(&d.table);
     let e = t.entry(id).unwrap();
     assert_eq!((e.mode, e.serial, e.connector), (mode, 1, 1));
@@ -523,6 +532,57 @@ fn update_mode_keeps_the_monitor() {
         Err(Status::InvalidParameter)
     );
     assert!(calls(&d).is_empty());
+}
+
+#[test]
+fn a_refused_mode_leaves_the_old_one() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let old = lock(&d.table).entry(id).unwrap().mode;
+    calls(&d);
+    let update = UpdateModeRequest {
+        monitor: id,
+        width: 2560,
+        height: 1440,
+        refresh_mhz: 60_000,
+    };
+    *d.idd().refuse_mode.lock().unwrap() = Some(Mode {
+        width: 2560,
+        height: 1440,
+        refresh_mhz: 60_000,
+    });
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    let c = calls(&d);
+    assert_eq!(c.len(), 3, "{c:?}");
+    assert!(
+        matches!(c[2], Call::Create { mode, .. } if mode == old),
+        "{c:?}"
+    );
+    assert_eq!(lock(&d.table).entry(id).unwrap().mode, old);
+    // Still there, and removable.
+    assert_eq!(d.remove(A, &RemoveRequest { monitor: id }), Ok(()));
+    assert_eq!(calls(&d), [Call::Depart(1001)]);
+
+    // Neither mode can be made: the monitor is gone.
+    let id = d.add(A, Some(&ME), &add(2)).unwrap().monitor;
+    calls(&d);
+    *d.idd().refuse.lock().unwrap() = true;
+    let update = UpdateModeRequest {
+        monitor: id,
+        ..update
+    };
+    assert_eq!(
+        d.update_mode(A, Some(&ME), &update),
+        Err(Status::Unsuccessful)
+    );
+    assert_eq!(count(&d), 0);
+    assert_eq!(
+        d.remove(A, &RemoveRequest { monitor: id }),
+        Err(Status::NotFound)
+    );
 }
 
 #[test]
@@ -648,7 +708,10 @@ fn an_adapter_restart_makes_the_monitors_again() {
         );
     }
     d.update_mode(A, Some(&ME), &update).unwrap();
-    assert!(matches!(calls(&d).as_slice(), [Call::Update(2001, _)]));
+    assert!(matches!(
+        calls(&d).as_slice(),
+        [Call::Depart(2001), Call::Create { adapter: 2, .. }]
+    ));
     d.cleanup(B);
     assert_eq!(calls(&d), [Call::Depart(2002)]);
 }

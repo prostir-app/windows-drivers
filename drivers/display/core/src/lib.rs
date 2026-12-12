@@ -133,8 +133,8 @@ pub struct Arrival<M> {
 
 /// What the driver asks of Windows: IddCx in the driver, a fake in the tests.
 ///
-/// The calls are made without the table's lock. [`Idd::create_monitor`],
-/// [`Idd::update_mode`] and [`Idd::depart`] are made while the monitor's own cell is
+/// The calls are made without the table's lock. [`Idd::create_monitor`] and
+/// [`Idd::depart`] are made while the monitor's own cell is
 /// locked, never two at a time for one monitor, and never on a monitor that departed
 /// or whose adapter stopped.
 pub trait Idd {
@@ -154,13 +154,6 @@ pub trait Idd {
         adapter: Self::Adapter,
         monitor: &NewMonitor<'_>,
     ) -> Result<Arrival<Self::Monitor>, Status>;
-
-    /// Gives the monitor its new one mode (`IddCxMonitorUpdateModes`).
-    ///
-    /// # Errors
-    ///
-    /// The status the `UPDATE_MODE` fails with.
-    fn update_mode(&self, monitor: Self::Monitor, mode: Mode) -> Result<(), Status>;
 
     /// Removes the monitor from Windows (`IddCxMonitorDeparture`).
     fn depart(&self, monitor: Self::Monitor);
@@ -216,6 +209,17 @@ enum State {
     Live,
     /// Being removed.
     Departing,
+}
+
+/// What makes a monitor of the table again in Windows.
+#[derive(Clone, Copy)]
+struct Again {
+    id: u32,
+    serial: u32,
+    connector: u32,
+    name: MonitorName,
+    flags: u32,
+    mode: Mode,
 }
 
 struct Entry<M> {
@@ -479,23 +483,80 @@ impl<I: Idd> Driver<I> {
             cell
         };
 
-        let slot = lock(&cell);
-        let monitor = {
+        let mut slot = lock(&cell);
+        let (monitor, adapter, generation, again) = {
             let t = lock(&self.table);
-            let live = t
-                .entry(request.monitor)
-                .is_some_and(|e| e.state == State::Live);
-            match (*slot, live, t.current(request.monitor)) {
-                (Some(monitor), true, Some(_)) => monitor,
-                (_, true, None) => return Err(Status::DeviceNotReady),
+            let entry = t.entry(request.monitor).filter(|e| e.state == State::Live);
+            match (*slot, entry, t.current(request.monitor)) {
+                (Some(monitor), Some(e), Some(adapter)) => (
+                    monitor,
+                    adapter,
+                    t.generation,
+                    Again {
+                        id: e.id,
+                        serial: e.serial,
+                        connector: e.connector,
+                        name: e.name,
+                        flags: e.flags,
+                        mode: e.mode,
+                    },
+                ),
+                (_, Some(_), None) => return Err(Status::DeviceNotReady),
                 _ => return Err(Status::NotFound),
             }
         };
-        self.idd.update_mode(monitor, mode)?;
-        if let Some(e) = lock(&self.table).entry_mut(request.monitor) {
-            e.mode = mode;
+        // `IddCxMonitorUpdateModes` changes only the target's modes, and Windows does not
+        // use one outside the EDID's (O5, seen on a real PC): the monitor leaves and comes
+        // back with a new EDID and the same id, serial, connector index and container id,
+        // so its target id stays.
+        self.idd.depart(monitor);
+        *slot = None;
+        let made = self.create(adapter, &Again { mode, ..again });
+        let result = match made {
+            Ok(arrival) => Ok((arrival, mode)),
+            // The old mode again, so that a refused mode leaves the monitor as it was.
+            Err(status) => match self.create(adapter, &again) {
+                Ok(arrival) => Err((Some((arrival, again.mode)), status)),
+                Err(_) => Err((None, status)),
+            },
+        };
+        let mut t = lock(&self.table);
+        let (made, status) = match result {
+            Ok(made) => (Some(made), Ok(())),
+            Err((made, status)) => (made, Err(status)),
+        };
+        match made {
+            Some((arrival, now)) => {
+                *slot = Some(arrival.monitor);
+                if let Some(e) = t.entry_mut(request.monitor) {
+                    e.mode = now;
+                    e.made_on = generation;
+                }
+            }
+            None => {
+                t.monitors.retain(|e| e.id != request.monitor);
+                // TODO(#4): a `Gone` event with `GONE_FAILED`.
+            }
         }
-        Ok(())
+        status
+    }
+
+    /// Builds the EDID and makes the monitor in Windows.
+    fn create(&self, adapter: I::Adapter, m: &Again) -> Result<Arrival<I::Monitor>, Status> {
+        let edid = prostir_display_edid::build(m.serial, m.name.as_bytes(), m.mode)
+            .map_err(|_| Status::Unsuccessful)?;
+        self.idd.create_monitor(
+            adapter,
+            &NewMonitor {
+                id: m.id,
+                serial: m.serial,
+                connector: m.connector,
+                container_id: container_id(m.serial),
+                mode: m.mode,
+                edid: edid.as_bytes(),
+                flags: m.flags,
+            },
+        )
     }
 
     /// `REMOVE`: removes a monitor of `handle` from Windows.
@@ -609,30 +670,22 @@ impl<I: Idd> Driver<I> {
             return;
         };
         let mut slot = lock(&cell);
-        let Some((serial, connector, name, flags, mode)) = ({
+        let Some(again) = ({
             let t = lock(&self.table);
             t.entry(id)
                 .filter(|e| e.state == State::Live && t.generation == generation)
-                .map(|e| (e.serial, e.connector, e.name, e.flags, e.mode))
+                .map(|e| Again {
+                    id,
+                    serial: e.serial,
+                    connector: e.connector,
+                    name: e.name,
+                    flags: e.flags,
+                    mode: e.mode,
+                })
         }) else {
             return;
         };
-        let made = prostir_display_edid::build(serial, name.as_bytes(), mode)
-            .map_err(|_| Status::Unsuccessful)
-            .and_then(|edid| {
-                self.idd.create_monitor(
-                    adapter,
-                    &NewMonitor {
-                        id,
-                        serial,
-                        connector,
-                        container_id: container_id(serial),
-                        mode,
-                        edid: edid.as_bytes(),
-                        flags,
-                    },
-                )
-            });
+        let made = self.create(adapter, &again);
         let mut t = lock(&self.table);
         match made {
             Ok(arrival) => {

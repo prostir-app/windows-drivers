@@ -22,10 +22,10 @@ use crate::context::ContextType;
 use crate::frames::Drain;
 use crate::iddcx::{
     _IDDSTRUCTENUM, IDARG_IN_ADAPTERSETRENDERADAPTER, IDARG_IN_MONITORCREATE,
-    IDARG_IN_SETSWAPCHAIN, IDARG_IN_UPDATEMODES, IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE,
-    IDDCX_ADAPTER, IDDCX_MONITOR, IDDCX_MONITOR_DESCRIPTION, IDDCX_MONITOR_DESCRIPTION_TYPE,
-    IDDCX_MONITOR_INFO, IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_TARGET_MODE,
-    IDDCX_UPDATE_REASON, call_iddcx, call_iddcx_void, structure_size,
+    IDARG_IN_SETSWAPCHAIN, IDARG_OUT_MONITORARRIVAL, IDARG_OUT_MONITORCREATE, IDDCX_ADAPTER,
+    IDDCX_MONITOR, IDDCX_MONITOR_DESCRIPTION, IDDCX_MONITOR_DESCRIPTION_TYPE, IDDCX_MONITOR_INFO,
+    IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_TARGET_MODE, call_iddcx, call_iddcx_void,
+    structure_size,
 };
 
 /// The WDF device's context: a `Box<Driver<Windows>>`.
@@ -101,9 +101,8 @@ pub unsafe fn adapter_driver<'a>(adapter: IDDCX_ADAPTER) -> Option<&'a ProstirDr
 
 /// What a monitor's WDF context holds.
 pub struct Monitor {
-    /// The one mode, for `EvtIddCxMonitorQueryTargetModes`. Its lock is a leaf: held
-    /// only to copy the mode.
-    mode: Mutex<Mode>,
+    /// The one mode, for `EvtIddCxMonitorQueryTargetModes`. A new mode is a new monitor.
+    mode: Mode,
     /// The EDID that IddCx was given, kept as long as the monitor lives.
     edid: Box<[u8]>,
     /// The thread that drains the monitor's swap chain, while it has one.
@@ -112,13 +111,8 @@ pub struct Monitor {
 
 impl Monitor {
     /// The current mode.
-    pub fn mode(&self) -> Mode {
-        *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn set_mode(&self, mode: Mode) -> Mode {
-        let mut current = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
-        core::mem::replace(&mut *current, mode)
+    pub const fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// Windows gave the monitor a swap chain: the old one's thread stops, a new one
@@ -254,7 +248,7 @@ impl Idd for Windows {
         new: &NewMonitor<'_>,
     ) -> Result<Arrival<MonitorHandle>, Status> {
         let state = Arc::new(Monitor {
-            mode: Mutex::new(new.mode),
+            mode: new.mode,
             edid: new.edid.into(),
             drain: Mutex::new(None),
         });
@@ -324,29 +318,6 @@ impl Idd for Windows {
             },
             target_id: arrived.OsTargetId,
         })
-    }
-
-    fn update_mode(&self, monitor: MonitorHandle, mode: Mode) -> Result<(), Status> {
-        let timing = Timing::for_mode(mode).map_err(|_| Status::InvalidParameter)?;
-        // SAFETY: core passes only monitors that have arrived and not departed.
-        let state = unsafe { self::monitor(monitor.0) }.ok_or(Status::Unsuccessful)?;
-        // The new mode first: IddCx may ask for the target modes during the call.
-        let old = state.set_mode(mode);
-        let mut target = target_mode(&timing);
-        let args = IDARG_IN_UPDATEMODES {
-            Reason: IDDCX_UPDATE_REASON::IDDCX_UPDATE_REASON_OTHER,
-            TargetModeCount: 1,
-            pTargetModes: &raw mut target,
-        };
-        // SAFETY: the monitor is live (above); `args` and `target` live through the
-        // call.
-        let status = unsafe { call_iddcx!(IddCxMonitorUpdateModes, monitor.0, &args) };
-        if NT_SUCCESS(status) {
-            Ok(())
-        } else {
-            state.set_mode(old);
-            Err(Status::Unsuccessful)
-        }
     }
 
     fn depart(&self, monitor: MonitorHandle) {
