@@ -15,6 +15,24 @@ use prostir_driver_interface::{Luid, Message, Status};
 
 use crate::sys::*;
 
+/// Puts every connected monitor on the desktop, extended, as Win+P's Extend does.
+/// The real monitors keep the modes Windows remembers for them.
+fn place() {
+    // SAFETY: no paths or modes are supplied; the flags ask for the extend topology.
+    let result = unsafe {
+        SetDisplayConfig(
+            0,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+        )
+    };
+    if result != 0 {
+        info(format!("SetDisplayConfig: error {result}"));
+    }
+}
+
 /// How long Windows may take to show or drop a monitor.
 const SETTLE: Duration = Duration::from_secs(10);
 
@@ -646,17 +664,22 @@ fn all() -> Result<(), String> {
         updated.is_ok(),
         format!("{updated:?}"),
     );
-    let ok = settle(|| {
+    let new_mode = || {
         target(first.adapter_luid, first.target_id)
             .and_then(|t| t.active)
             .is_some_and(|(w, h, ..)| (w, h) == (2560, 1440))
-    });
-    let shown = target(first.adapter_luid, first.target_id);
-    if shown.as_ref().is_some_and(|t| t.active.is_some()) {
-        r.check("update: the new mode on the desktop", ok, describe(&shown));
-    } else {
-        info(format!("update: not on the desktop: {}", describe(&shown)));
+    };
+    let mut ok = settle(new_mode);
+    if !ok {
+        // Windows may take the monitor off the desktop when its modes change; the
+        // program then places it again, as here.
+        let shown = target(first.adapter_luid, first.target_id);
+        info(format!("update: placed again, was {}", describe(&shown)));
+        place();
+        ok = settle(new_mode);
     }
+    let shown = target(first.adapter_luid, first.target_id);
+    r.check("update: the new mode on the desktop", ok, describe(&shown));
     r.check(
         "update: the same target",
         shown.as_ref().is_some_and(|t| t.available),

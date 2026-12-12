@@ -6,6 +6,7 @@
     non_snake_case,
     non_camel_case_types,
     dead_code,
+    clippy::upper_case_acronyms,
     reason = "Windows' own names, declared as the headers have them"
 )]
 
@@ -39,6 +40,7 @@ pub const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
 pub const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
 pub const DISPLAYCONFIG_MODE_INFO_TYPE_TARGET: u32 = 2;
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
+pub const SDC_TOPOLOGY_EXTEND: u32 = 0x4;
 pub const SDC_APPLY: u32 = 0x80;
 pub const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
 pub const SDC_ALLOW_CHANGES: u32 = 0x400;
