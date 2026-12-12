@@ -301,8 +301,9 @@ the driver with a certificate made on the runner for that run only and runs
 major; add, update, remove; another handle's monitor; bad input; closing a handle and
 ending its process, with CCD checked; `WAIT_EVENT` (its limit, calls sent from a thread
 that then ends, cancellation when the handle closes); a frame drawn on a monitor and
-read from the shared textures by name, a held texture that gets no frame, and a cursor
-move that arrives with its shape and brings no frame. Still to add: end the driver host
+read from the shared textures by name, and a held texture that gets no frame (seen on
+`windows-latest`, #4); a cursor move that arrives with its shape and brings no frame,
+only where a mouse is present: the runner has none, so Windows shows no cursor there. Still to add: end the driver host
 and check that the interface returns; open from a low integrity process, an
 AppContainer, a restricted token and with a name after the interface's path
 (INTERFACE.md, section 11); ARM64.
@@ -433,10 +434,12 @@ depends on it is merged.
    `OpenSharedResourceByName` (prostir-app/prostir#472). Seen on a real PC (#4): yes,
    all three, read and write, on a D3D11 device of the GPU the event names; a frame
    drawn on the monitor is in them, and the keyed mutex keeps a held texture unwritten.
+   The same on the CI runner's basic render adapter.
 9. The hardware cursor: when it may be set up, and what happens to a cursor larger than
    256 by 256. Seen on a real PC (#4): set up when the swap chain is assigned, it works;
    a cursor move gives a position and no frame, and the position plus the shape's hot
-   spot is where the cursor points. A larger cursor is not checked yet.
+   spot is where the cursor points. On the CI runner, which has no mouse, no cursor
+   event comes. A larger cursor is not checked yet.
 10. The INF's security: whether the SDDL hinders IddCx or the display stack; whether
     UMDF applies `FILE_DEVICE_SECURE_OPEN` and lets `EvtDeviceFileCreate` refuse a
     trailing name; that a low integrity process opens for reading only, and an

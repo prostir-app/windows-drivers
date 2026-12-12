@@ -322,7 +322,10 @@ unsafe extern "system" {
     pub fn SetClassLongPtrW(window: HWND, index: i32, value: isize) -> usize;
     pub fn SetProcessDpiAwarenessContext(context: isize) -> BOOL;
     pub fn LoadCursorW(instance: HANDLE, name: usize) -> HANDLE;
+    pub fn GetSystemMetrics(index: i32) -> i32;
 }
+
+pub const SM_MOUSEPRESENT: i32 = 19;
 
 #[link(name = "gdi32")]
 unsafe extern "system" {

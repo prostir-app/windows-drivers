@@ -817,6 +817,16 @@ pub(super) fn frames_and_cursor(r: &mut Report, path: &str) -> Result<(), String
         }
     }
     let last = cursors.last().copied();
+    // SAFETY: no arguments.
+    let mouse = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
+    if !mouse && cursors.is_empty() {
+        // Without a mouse (a CI runner) Windows shows no cursor, so there is none to
+        // hand over.
+        info("cursor: no mouse on this PC, so Windows shows no cursor; not checked");
+        drop(window);
+        r.check("frames: remove", d.remove(id).is_ok(), "");
+        return Ok(());
+    }
     r.check(
         "a cursor move arrives as a Cursor event",
         matches!(last, Some(Event::Cursor { visible: true, shape_id, .. }) if shape_id != 0),
