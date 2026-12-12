@@ -1,0 +1,13 @@
+[package]
+name = "prostir-display-test"
+description = "The manual hardware test of Prostir Display: drives the installed driver through its control interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+prostir-driver-interface.workspace = true

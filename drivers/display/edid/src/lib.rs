@@ -347,6 +347,93 @@ fn displayid_block(timing: &Timing) -> Option<[u8; 128]> {
     Some(b)
 }
 
+/// The one timing an EDID made by [`build`] describes: the preferred timing of its
+/// DisplayID extension if it has one, otherwise the first detailed timing of its base
+/// block. `None` when the bytes hold neither.
+///
+/// The driver reads the EDID that IddCx hands back to it
+/// (`EvtIddCxParseMonitorDescription`), so this takes any bytes, of any length, and
+/// never panics. It does not check the checksums: the bytes are the driver's own.
+#[must_use]
+pub fn preferred_timing(edid: &[u8]) -> Option<Timing> {
+    let base = edid.get(..128)?;
+    if base.get(..8)? != [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] {
+        return None;
+    }
+    if *base.get(126)? > 0
+        && let Some(timing) = edid.get(128..256).and_then(read_displayid_block)
+    {
+        return Some(timing);
+    }
+    read_detailed_timing(base.get(54..72)?.first_chunk::<18>()?)
+}
+
+/// The timing of an 18-byte detailed timing descriptor; `None` for a display
+/// descriptor (a pixel clock of 0) or an empty mode.
+fn read_detailed_timing(d: &[u8; 18]) -> Option<Timing> {
+    let [c0, c1, h, hb, hhi, v, vb, vhi, hf, hs, vfs, low, ..] = *d;
+    let clock_10khz = u32::from(u16::from_le_bytes([c0, c1]));
+    let twelve = |lo: u8, hi: u8| u32::from(lo) | (u32::from(hi & 0xF) << 8);
+    let timing = Timing {
+        h_active: twelve(h, hhi >> 4),
+        h_blank: twelve(hb, hhi),
+        v_active: twelve(v, vhi >> 4),
+        v_blank: twelve(vb, vhi),
+        h_front: u32::from(hf) | (u32::from((low >> 6) & 3) << 8),
+        h_sync: u32::from(hs) | (u32::from((low >> 4) & 3) << 8),
+        v_front: u32::from(vfs >> 4) | (u32::from((low >> 2) & 3) << 4),
+        v_sync: u32::from(vfs & 0xF) | (u32::from(low & 3) << 4),
+        clock_10khz,
+    };
+    (clock_10khz > 0 && timing.h_active > 0 && timing.v_active > 0).then_some(timing)
+}
+
+/// The preferred type I timing of a DisplayID extension block (or its first one).
+fn read_displayid_block(block: &[u8]) -> Option<Timing> {
+    if *block.first()? != 0x70 {
+        return None;
+    }
+    // The section: version, bytes of data blocks, product type, extension count.
+    let len = usize::from(*block.get(2)?);
+    let blocks = block.get(5..5 + len)?;
+    let mut first = None;
+    let mut at = 0;
+    while let Some(head) = blocks.get(at..at + 3) {
+        let (tag, payload) = (head[0], usize::from(head[2]));
+        let body = blocks.get(at + 3..at + 3 + payload)?;
+        if tag == 0x03 {
+            for d in body.as_chunks::<20>().0 {
+                let preferred = d[3] & 0x80 != 0;
+                let timing = read_displayid_timing(d);
+                if preferred && timing.is_some() {
+                    return timing;
+                }
+                first = first.or(timing);
+            }
+        }
+        at += 3 + payload;
+    }
+    first
+}
+
+/// The timing of a 20-byte DisplayID 1.3 type I descriptor.
+fn read_displayid_timing(d: &[u8; 20]) -> Option<Timing> {
+    let clock_10khz = u32::from_le_bytes([d[0], d[1], d[2], 0]) + 1;
+    // Each field is the value less one; bit 15 of the sync offsets is the polarity.
+    let field = |i: usize, mask: u16| u32::from(u16::from_le_bytes([d[i], d[i + 1]]) & mask) + 1;
+    Some(Timing {
+        h_active: field(4, 0xFFFF),
+        h_blank: field(6, 0xFFFF),
+        h_front: field(8, 0x7FFF),
+        h_sync: field(10, 0xFFFF),
+        v_active: field(12, 0xFFFF),
+        v_blank: field(14, 0xFFFF),
+        v_front: field(16, 0x7FFF),
+        v_sync: field(18, 0xFFFF),
+        clock_10khz,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +604,77 @@ mod tests {
             ..FHD60
         };
         assert_eq!(build(1, b"x", fast), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn the_timing_reads_back() {
+        let modes = [
+            (1920, 1080, 60_000),
+            (640, 480, 1_000),
+            (2560, 1440, 59_940),
+            (4095, 2160, 60_000),
+            // DisplayID: a vertical front porch over 63 lines, over 4095 pixels, a
+            // pixel clock over 655.35 MHz, and the largest the interface allows.
+            (2560, 1440, 144_000),
+            (5120, 1440, 60_000),
+            (3840, 2160, 120_000),
+            (16384, 16384, 60_000),
+        ];
+        for (width, height, refresh_mhz) in modes {
+            let mode = Mode {
+                width,
+                height,
+                refresh_mhz,
+            };
+            let e = build(7, b"Prostir-1", mode).unwrap();
+            assert_eq!(
+                preferred_timing(e.as_bytes()),
+                Some(Timing::for_mode(mode).unwrap()),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_any_bytes_never_panics() {
+        assert_eq!(preferred_timing(&[]), None);
+        assert_eq!(preferred_timing(&[0; 128]), None);
+        let good = build(1, b"x", FHD60).unwrap();
+        assert_eq!(preferred_timing(&good.as_bytes()[..127]), None);
+        let wide = build(
+            1,
+            b"x",
+            Mode {
+                width: 5120,
+                height: 1440,
+                refresh_mhz: 60_000,
+            },
+        )
+        .unwrap();
+        // A pseudo-random walk over every byte of both kinds of EDID, cut short too.
+        let mut seed = 0x9E37_79B9_u32;
+        for source in [good.as_bytes(), wide.as_bytes()] {
+            for _ in 0..20_000 {
+                let mut b = [0u8; 256];
+                b[..source.len()].copy_from_slice(source);
+                for _ in 0..4 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    b[(seed % 256) as usize] = (seed >> 8) as u8;
+                }
+                let len = (seed >> 16) as usize % 300;
+                let _ = preferred_timing(&b[..len.min(256)]);
+            }
+        }
+        // A data block whose length runs past the section.
+        let mut b = [0u8; 256];
+        b[..256].copy_from_slice(wide.as_bytes());
+        b[128 + 7] = 0xFF;
+        assert_eq!(
+            preferred_timing(&b),
+            read_detailed_timing(b[54..72].try_into().unwrap())
+        );
     }
 
     #[test]

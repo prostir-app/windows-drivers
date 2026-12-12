@@ -1,5 +1,4 @@
-//! IddCx's callbacks and the handle cleanup. Stubs for now: each says what it will do
-//! and which issue does it.
+//! IddCx's callbacks, the power callbacks and the handle cleanup.
 //!
 //! Every callback is `extern "C"`, the ABI of the function pointer types that bindgen
 //! makes from the WDK's headers (`wdk-sys` for WDF, `build.rs` for IddCx): Rust does
@@ -9,60 +8,207 @@
 //! callback may panic: each returns an `NTSTATUS`, except `file_cleanup`, which
 //! returns nothing.
 
-use wdk_sys::{NTSTATUS, STATUS_NOT_IMPLEMENTED, WDFFILEOBJECT};
-
-use crate::iddcx::{
-    IDARG_IN_ADAPTER_INIT_FINISHED, IDARG_IN_COMMITMODES, IDARG_IN_GETDEFAULTDESCRIPTIONMODES,
-    IDARG_IN_PARSEMONITORDESCRIPTION, IDARG_IN_QUERYTARGETMODES, IDARG_IN_SETSWAPCHAIN,
-    IDARG_OUT_GETDEFAULTDESCRIPTIONMODES, IDARG_OUT_PARSEMONITORDESCRIPTION,
-    IDARG_OUT_QUERYTARGETMODES, IDDCX_ADAPTER, IDDCX_MONITOR,
+use prostir_display_core::{HandleId, MAX_MONITORS, Timing};
+use wdk_sys::{
+    NT_SUCCESS, NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
+    WDF_POWER_DEVICE_STATE, WDFDEVICE, WDFFILEOBJECT, call_unsafe_wdf_function_binding,
 };
+
+use crate::device::{self, ADAPTER_CONTEXT, Adapter, monitor_mode, target_mode};
+use crate::iddcx::{
+    _IDDSTRUCTENUM, IDARG_IN_ADAPTER_INIT, IDARG_IN_ADAPTER_INIT_FINISHED, IDARG_IN_COMMITMODES,
+    IDARG_IN_GETDEFAULTDESCRIPTIONMODES, IDARG_IN_PARSEMONITORDESCRIPTION,
+    IDARG_IN_QUERYTARGETMODES, IDARG_IN_SETSWAPCHAIN, IDARG_OUT_ADAPTER_INIT,
+    IDARG_OUT_GETDEFAULTDESCRIPTIONMODES, IDARG_OUT_PARSEMONITORDESCRIPTION,
+    IDARG_OUT_QUERYTARGETMODES, IDDCX_ADAPTER, IDDCX_ADAPTER_CAPS, IDDCX_ADAPTER_FLAGS,
+    IDDCX_ENDPOINT_DIAGNOSTIC_INFO, IDDCX_ENDPOINT_VERSION, IDDCX_FEATURE_IMPLEMENTATION,
+    IDDCX_MONITOR, IDDCX_TRANSMISSION_TYPE, call_iddcx, structure_size,
+};
+
+/// A wide string with its closing zero, from ASCII, at compile time.
+const fn wide<const N: usize>(text: &str) -> [u16; N] {
+    let bytes = text.as_bytes();
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < bytes.len() && i + 1 < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+/// What Windows shows about the adapter's "end point" in its diagnostics.
+static NAME: [u16; 16] = wide("Prostir Display");
+static MANUFACTURER: [u16; 8] = wide("Prostir");
+
+/// `EvtDeviceD0Entry`: the device is on; start the adapter
+/// (`IddCxAdapterInitAsync`). It finishes in [`adapter_init_finished`]. Called again
+/// after every power down (sleep), as in Microsoft's IddCx sample.
+pub(crate) extern "C" fn d0_entry(
+    device: WDFDEVICE,
+    _previous: WDF_POWER_DEVICE_STATE,
+) -> NTSTATUS {
+    let sizes = (
+        structure_size::<IDDCX_ADAPTER_CAPS>(_IDDSTRUCTENUM::INDEX_IDDCX_ADAPTER_CAPS),
+        structure_size::<IDDCX_ENDPOINT_DIAGNOSTIC_INFO>(
+            _IDDSTRUCTENUM::INDEX_IDDCX_ENDPOINT_DIAGNOSTIC_INFO,
+        ),
+        structure_size::<IDDCX_ENDPOINT_VERSION>(_IDDSTRUCTENUM::INDEX_IDDCX_ENDPOINT_VERSION),
+    );
+    let (Some(caps_size), Some(diagnostics_size), Some(version_size)) = sizes else {
+        // An IddCx that does not know these structures cannot run the driver; the device
+        // stays up so that `VERSION` still answers, and `ADD` says the adapter is not
+        // ready.
+        return STATUS_SUCCESS;
+    };
+    let mut version = IDDCX_ENDPOINT_VERSION {
+        Size: version_size,
+        MajorVer: crate::DRIVER_VERSION[0].into(),
+        MinorVer: crate::DRIVER_VERSION[1].into(),
+        Build: crate::DRIVER_VERSION[2].into(),
+        SKU: 0,
+    };
+    let mut caps = IDDCX_ADAPTER_CAPS {
+        Size: caps_size,
+        Flags: IDDCX_ADAPTER_FLAGS::IDDCX_ADAPTER_FLAGS_NONE,
+        MaxMonitorsSupported: MAX_MONITORS,
+        EndPointDiagnostics: IDDCX_ENDPOINT_DIAGNOSTIC_INFO {
+            Size: diagnostics_size,
+            TransmissionType: IDDCX_TRANSMISSION_TYPE::IDDCX_TRANSMISSION_TYPE_WIRED_OTHER,
+            pEndPointFriendlyName: NAME.as_ptr(),
+            pEndPointModelName: NAME.as_ptr(),
+            pEndPointManufacturerName: MANUFACTURER.as_ptr(),
+            pHardwareVersion: &raw mut version,
+            pFirmwareVersion: &raw mut version,
+            GammaSupport: IDDCX_FEATURE_IMPLEMENTATION::IDDCX_FEATURE_IMPLEMENTATION_NONE,
+        },
+        ..IDDCX_ADAPTER_CAPS::default()
+    };
+    let mut attributes = ADAPTER_CONTEXT.attributes(None);
+    let args = IDARG_IN_ADAPTER_INIT {
+        WdfDevice: device,
+        pCaps: &raw mut caps,
+        ObjectAttributes: &raw mut attributes,
+    };
+    let mut out = IDARG_OUT_ADAPTER_INIT::default();
+    // SAFETY: the device is the driver's, initialised for IddCx; `args` and what it
+    // points to live through the call.
+    let status = unsafe { call_iddcx!(IddCxAdapterInitAsync, &args, &mut out) };
+    if NT_SUCCESS(status) && !out.AdapterObject.is_null() {
+        // SAFETY: the adapter was just made with `ADAPTER_CONTEXT`. IddCx calls
+        // `adapter_init_finished` later, as Microsoft's sample also assumes.
+        unsafe { ADAPTER_CONTEXT.set(out.AdapterObject.cast(), device.cast()) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `EvtDeviceD0Exit`: the device powers down (sleep); Windows takes the monitors with
+/// the adapter.
+pub(crate) extern "C" fn d0_exit(device: WDFDEVICE, _target: WDF_POWER_DEVICE_STATE) -> NTSTATUS {
+    // SAFETY: a callback of the live device.
+    if let Some(driver) = unsafe { device::driver(device) } {
+        driver.adapter_stopped();
+    }
+    STATUS_SUCCESS
+}
 
 /// The adapter is up (or failed to start).
 pub(crate) extern "C" fn adapter_init_finished(
-    _adapter: IDDCX_ADAPTER,
-    _args: *const IDARG_IN_ADAPTER_INIT_FINISHED,
+    adapter: IDDCX_ADAPTER,
+    args: *const IDARG_IN_ADAPTER_INIT_FINISHED,
 ) -> NTSTATUS {
-    // TODO(#3): note the adapter's LUID for `AddReply`; monitors can be made now.
-    STATUS_NOT_IMPLEMENTED
+    // SAFETY: IddCx passes its own arguments, valid during the call.
+    let Some(args) = (unsafe { args.as_ref() }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if NT_SUCCESS(args.AdapterInitStatus) {
+        // SAFETY: a callback of the live adapter.
+        if let Some(driver) = unsafe { device::adapter_driver(adapter) } {
+            driver.adapter_started(Adapter(adapter));
+        }
+    }
+    STATUS_SUCCESS
 }
 
-/// The modes in a monitor's EDID (ours, from `prostir-display-edid`).
+/// The modes in a monitor's EDID: the one mode it was made with, preferred.
 pub(crate) extern "C" fn parse_monitor_description(
-    _args: *const IDARG_IN_PARSEMONITORDESCRIPTION,
-    _out: *mut IDARG_OUT_PARSEMONITORDESCRIPTION,
+    args: *const IDARG_IN_PARSEMONITORDESCRIPTION,
+    out: *mut IDARG_OUT_PARSEMONITORDESCRIPTION,
 ) -> NTSTATUS {
-    // TODO(#3): the one mode the monitor was added with, preferred.
-    STATUS_NOT_IMPLEMENTED
+    // SAFETY: IddCx passes its own arguments, valid during the call.
+    let (Some(args), Some(out)) = (unsafe { args.as_ref() }, unsafe { out.as_mut() }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let description = &args.MonitorDescription;
+    let length = usize::try_from(description.DataSize).unwrap_or(0);
+    let edid: &[u8] = if description.pData.is_null() {
+        &[]
+    } else {
+        // SAFETY: IddCx gives `DataSize` readable bytes at `pData`, the EDID the driver
+        // made the monitor with.
+        unsafe { core::slice::from_raw_parts(description.pData.cast::<u8>(), length) }
+    };
+    let Some(timing) = prostir_display_edid::preferred_timing(edid) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    out.MonitorModeBufferOutputCount = 1;
+    out.PreferredMonitorModeIdx = 0;
+    // With no buffer, IddCx only asks how many there are.
+    if args.MonitorModeBufferInputCount == 0 || args.pMonitorModes.is_null() {
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: IddCx gives room for `MonitorModeBufferInputCount` modes, at least one.
+    unsafe { args.pMonitorModes.write(monitor_mode(&timing)) };
+    STATUS_SUCCESS
 }
 
-/// Modes of a monitor without an EDID; ours always have one.
+/// Modes of a monitor without an EDID: none, since every monitor has one.
 pub(crate) extern "C" fn monitor_default_modes(
     _monitor: IDDCX_MONITOR,
     _args: *const IDARG_IN_GETDEFAULTDESCRIPTIONMODES,
-    _out: *mut IDARG_OUT_GETDEFAULTDESCRIPTIONMODES,
+    out: *mut IDARG_OUT_GETDEFAULTDESCRIPTIONMODES,
 ) -> NTSTATUS {
-    // TODO(#3): none; every monitor is made with an EDID.
-    STATUS_NOT_IMPLEMENTED
+    // SAFETY: IddCx passes its own arguments, valid during the call.
+    if let Some(out) = unsafe { out.as_mut() } {
+        out.DefaultMonitorModeBufferOutputCount = 0;
+        out.PreferredMonitorModeIdx = 0;
+    }
+    STATUS_SUCCESS
 }
 
-/// The modes the monitor's target can drive.
+/// The modes the monitor's target can drive: its one mode, so Windows does not change
+/// it by itself.
 pub(crate) extern "C" fn monitor_query_target_modes(
-    _monitor: IDDCX_MONITOR,
-    _args: *const IDARG_IN_QUERYTARGETMODES,
-    _out: *mut IDARG_OUT_QUERYTARGETMODES,
+    monitor: IDDCX_MONITOR,
+    args: *const IDARG_IN_QUERYTARGETMODES,
+    out: *mut IDARG_OUT_QUERYTARGETMODES,
 ) -> NTSTATUS {
-    // TODO(#3): the monitor's one mode, so Windows does not change it by itself.
-    STATUS_NOT_IMPLEMENTED
+    // SAFETY: IddCx passes its own arguments, valid during the call.
+    let (Some(args), Some(out)) = (unsafe { args.as_ref() }, unsafe { out.as_mut() }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: a callback of the live monitor.
+    let Some(state) = (unsafe { device::monitor(monitor) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(timing) = Timing::for_mode(state.mode()) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    out.TargetModeBufferOutputCount = 1;
+    if args.TargetModeBufferInputCount == 0 || args.pTargetModes.is_null() {
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: IddCx gives room for `TargetModeBufferInputCount` modes, at least one.
+    unsafe { args.pTargetModes.write(target_mode(&timing)) };
+    STATUS_SUCCESS
 }
 
-/// Windows set the modes of the adapter's monitors.
+/// Windows set the modes of the adapter's monitors; the textures follow the swap chain.
 pub(crate) extern "C" fn adapter_commit_modes(
     _adapter: IDDCX_ADAPTER,
     _args: *const IDARG_IN_COMMITMODES,
 ) -> NTSTATUS {
-    // TODO(#3): nothing to do but accept; the textures follow the swap chain.
-    STATUS_NOT_IMPLEMENTED
+    STATUS_SUCCESS
 }
 
 /// Windows gave a monitor a swap chain to drain.
@@ -78,12 +224,17 @@ pub(crate) extern "C" fn monitor_assign_swap_chain(
 /// Windows took a monitor's swap chain back.
 pub(crate) extern "C" fn monitor_unassign_swap_chain(_monitor: IDDCX_MONITOR) -> NTSTATUS {
     // TODO(#4): stop the monitor's thread; the textures stay until the next one.
-    STATUS_NOT_IMPLEMENTED
+    STATUS_SUCCESS
 }
 
 /// A handle to the control interface is closing: its process closed it, exited or
-/// crashed.
-pub(crate) extern "C" fn file_cleanup(_file: WDFFILEOBJECT) {
-    // TODO(#3): remove every monitor this handle added and cancel its pending
-    // `WAIT_EVENT` calls.
+/// crashed. Its monitors leave Windows.
+pub(crate) extern "C" fn file_cleanup(file: WDFFILEOBJECT) {
+    // SAFETY: WDF passes a live file object of the driver's device.
+    let device = unsafe { call_unsafe_wdf_function_binding!(WdfFileObjectGetDevice, file) };
+    // SAFETY: the file object's device lives at least as long as this callback.
+    if let Some(driver) = unsafe { device::driver(device) } {
+        driver.cleanup(HandleId(file as usize));
+    }
+    // TODO(#4): cancel its pending `WAIT_EVENT` calls.
 }

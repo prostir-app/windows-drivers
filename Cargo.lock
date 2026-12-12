@@ -404,14 +404,31 @@ name = "prostir-display"
 version = "0.1.0"
 dependencies = [
  "bindgen",
+ "prostir-display-core",
+ "prostir-display-edid",
  "prostir-driver-interface",
  "wdk-build",
  "wdk-sys",
 ]
 
 [[package]]
+name = "prostir-display-core"
+version = "0.1.0"
+dependencies = [
+ "prostir-display-edid",
+ "prostir-driver-interface",
+]
+
+[[package]]
 name = "prostir-display-edid"
 version = "0.1.0"
+
+[[package]]
+name = "prostir-display-test"
+version = "0.1.0"
+dependencies = [
+ "prostir-driver-interface",
+]
 
 [[package]]
 name = "prostir-driver-interface"

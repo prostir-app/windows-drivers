@@ -1,12 +1,18 @@
 //! The control interface: calls from the Prostir program (`prostir-driver-interface`).
 
-use prostir_driver_interface::display::{self as interface, VersionReply, VersionRequest};
+use prostir_display_core::HandleId;
+use prostir_driver_interface::display::{
+    self as interface, AddRequest, RemoveRequest, SetRenderAdapterRequest, UpdateModeRequest,
+    VersionReply, VersionRequest,
+};
 use prostir_driver_interface::{Message, Status};
 use wdk_sys::{
     NT_SUCCESS, NTSTATUS, PVOID, STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_IMPLEMENTED,
     STATUS_SUCCESS, ULONG, ULONG_PTR, WDFDEVICE, WDFREQUEST, call_unsafe_wdf_function_binding,
 };
 
+use crate::caller::caller;
+use crate::device::{self, ProstirDriver};
 use crate::iddcx::{IDARG_OUT_GETVERSION, call_iddcx};
 
 // The interface crate's statuses are the Windows headers' (INTERFACE.md, section 10).
@@ -25,33 +31,23 @@ const _: () = {
     assert!(Status::Unsuccessful.ntstatus() == wdk_sys::STATUS_UNSUCCESSFUL);
 };
 
-/// The driver's own version, from the workspace's: major, minor, patch.
-const DRIVER_VERSION: [u16; 3] = [
-    number(env!("CARGO_PKG_VERSION_MAJOR")),
-    number(env!("CARGO_PKG_VERSION_MINOR")),
-    number(env!("CARGO_PKG_VERSION_PATCH")),
-];
-
 /// A call on the device interface. IddCx owns the device's queue and passes the calls
-/// on here; each is completed before this returns, for now. `extern "C"` like every
-/// callback (see `callbacks.rs`).
+/// on here; each is completed before this returns (`WAIT_EVENT`, which stays pending,
+/// comes with #4). `extern "C"` like every callback (see `callbacks.rs`).
 pub(crate) extern "C" fn device_io_control(
-    _device: WDFDEVICE,
+    device: WDFDEVICE,
     request: WDFREQUEST,
     _output_length: usize,
     input_length: usize,
     code: ULONG,
 ) {
-    let (status, written) = match code {
-        interface::IOCTL_VERSION => version(request, input_length),
-        // TODO(#3): monitors, owned by the calling handle.
-        interface::IOCTL_ADD
-        | interface::IOCTL_UPDATE_MODE
-        | interface::IOCTL_REMOVE
-        | interface::IOCTL_SET_RENDER_ADAPTER => (STATUS_NOT_IMPLEMENTED, 0),
-        // TODO(#4): events kept pending until there is one; cursor shapes.
-        interface::IOCTL_WAIT_EVENT | interface::IOCTL_CURSOR_SHAPE => (STATUS_NOT_IMPLEMENTED, 0),
-        _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
+    // SAFETY: a callback of the live device.
+    let (status, written) = match unsafe { device::driver(device) } {
+        Some(driver) => match dispatch(driver, request, input_length, code) {
+            Ok(written) => (STATUS_SUCCESS, written),
+            Err(status) => (status, 0),
+        },
+        None => (Status::DeviceNotReady.ntstatus(), 0),
     };
     // SAFETY: `request` is the one WDF gave this call, completed exactly once here.
     unsafe {
@@ -64,49 +60,101 @@ pub(crate) extern "C" fn device_io_control(
     }
 }
 
-/// Answers `IOCTL_VERSION`: a `VersionRequest` or no input.
-fn version(request: WDFREQUEST, input_length: usize) -> (NTSTATUS, usize) {
-    // Input and output share one buffer (METHOD_BUFFERED): the request is read whole
-    // before the reply is written.
-    if input_length > 0 {
-        let mut buffer: PVOID = core::ptr::null_mut();
-        let mut length: usize = 0;
-        // SAFETY: `request` is the one WDF gave this call, not completed yet. Any
-        // length is taken; `decode` checks it.
-        let status = unsafe {
-            call_unsafe_wdf_function_binding!(
-                WdfRequestRetrieveInputBuffer,
-                request,
-                1,
-                &mut buffer,
-                &mut length,
-            )
-        };
-        if !NT_SUCCESS(status) {
-            return (status, 0);
+/// Runs one call; the bytes written into the output buffer, or the status it fails
+/// with.
+fn dispatch(
+    driver: &ProstirDriver,
+    request: WDFREQUEST,
+    input_length: usize,
+    code: ULONG,
+) -> Result<usize, NTSTATUS> {
+    let fail = |s: Status| s.ntstatus();
+    match code {
+        interface::IOCTL_VERSION => version(driver, request, input_length),
+        interface::IOCTL_ADD => {
+            let add = read::<AddRequest>(request)?;
+            let handle = handle(request)?;
+            let reply = driver
+                .add(handle, caller(request).as_ref(), &add)
+                .map_err(fail)?;
+            write(request, &reply)
         }
-        if buffer.is_null() {
-            return (Status::InvalidParameter.ntstatus(), 0);
+        interface::IOCTL_UPDATE_MODE => {
+            let update = read::<UpdateModeRequest>(request)?;
+            let handle = handle(request)?;
+            driver
+                .update_mode(handle, caller(request).as_ref(), &update)
+                .map_err(fail)?;
+            Ok(0)
         }
-        // SAFETY: WDF gave `length` readable bytes at `buffer`, the request's until it
-        // completes; nothing writes them while this slice lives.
-        let input =
-            unsafe { core::slice::from_raw_parts(buffer.cast::<u8>().cast_const(), length) };
-        if let Err(e) = VersionRequest::decode(input) {
-            return (e.status().ntstatus(), 0);
+        interface::IOCTL_REMOVE => {
+            let remove = read::<RemoveRequest>(request)?;
+            driver.remove(handle(request)?, &remove).map_err(fail)?;
+            Ok(0)
         }
-        // TODO(#3): the first VersionRequest fixes the handle's version and records
-        // its user and session (INTERFACE.md, sections 2 and 11).
+        interface::IOCTL_SET_RENDER_ADAPTER => {
+            let render = read::<SetRenderAdapterRequest>(request)?;
+            let handle = handle(request)?;
+            driver
+                .set_render_adapter(handle, caller(request).as_ref(), &render)
+                .map_err(fail)?;
+            Ok(0)
+        }
+        // TODO(#4): events kept pending until there is one; cursor shapes.
+        interface::IOCTL_WAIT_EVENT | interface::IOCTL_CURSOR_SHAPE => Err(STATUS_NOT_IMPLEMENTED),
+        _ => Err(STATUS_INVALID_DEVICE_REQUEST),
     }
-    let reply = VersionReply {
-        interface_major: interface::INTERFACE_MAJOR,
-        interface_minor: interface::INTERFACE_MINOR,
-        driver_version: DRIVER_VERSION,
-        iddcx_version: iddcx_version(),
-        max_monitors: crate::MAX_MONITORS,
-        // TODO(#4): FEATURE_HARDWARE_CURSOR and FEATURE_FRAMES once they work.
-        features: 0,
+}
+
+/// The handle a call came on: its file object. Without one, the call cannot be tied to
+/// a handle and fails as if `VERSION` had not been sent.
+fn handle(request: WDFREQUEST) -> Result<HandleId, NTSTATUS> {
+    // SAFETY: `request` is a live request WDF gave the driver, not completed.
+    let file = unsafe { call_unsafe_wdf_function_binding!(WdfRequestGetFileObject, request) };
+    if file.is_null() {
+        Err(Status::InvalidDeviceState.ntstatus())
+    } else {
+        Ok(HandleId(file as usize))
+    }
+}
+
+/// The call's input bytes: what WDF gives, of any length (`decode` checks it).
+fn input<'a>(request: WDFREQUEST) -> Result<&'a [u8], NTSTATUS> {
+    let mut buffer: PVOID = core::ptr::null_mut();
+    let mut length: usize = 0;
+    // SAFETY: `request` is the one WDF gave this call, not completed yet. Any length
+    // is taken.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfRequestRetrieveInputBuffer,
+            request,
+            0,
+            &mut buffer,
+            &mut length,
+        )
     };
+    if !NT_SUCCESS(status) {
+        // No input buffer at all reads as no bytes, which `decode` refuses.
+        return Ok(&[]);
+    }
+    if buffer.is_null() {
+        return Ok(&[]);
+    }
+    // SAFETY: WDF gave `length` readable bytes at `buffer`, the request's until it
+    // completes; the slice is read whole before anything is written to the shared
+    // buffer (METHOD_BUFFERED), and dropped before the request completes.
+    Ok(unsafe { core::slice::from_raw_parts(buffer.cast::<u8>().cast_const(), length) })
+}
+
+/// The call's input as a structure, checked against the buffer and its size field.
+fn read<T: Message>(request: WDFREQUEST) -> Result<T, NTSTATUS> {
+    T::decode(input(request)?)
+        .map(|(value, _)| value)
+        .map_err(|e| e.status().ntstatus())
+}
+
+/// Writes an answer into the call's output buffer, by the append rule.
+fn write<T: Message>(request: WDFREQUEST, reply: &T) -> Result<usize, NTSTATUS> {
     let mut buffer: PVOID = core::ptr::null_mut();
     let mut length: usize = 0;
     // SAFETY: `request` is the one WDF gave this call, not completed yet.
@@ -114,21 +162,43 @@ fn version(request: WDFREQUEST, input_length: usize) -> (NTSTATUS, usize) {
         call_unsafe_wdf_function_binding!(
             WdfRequestRetrieveOutputBuffer,
             request,
-            VersionReply::MIN_SIZE,
+            T::MIN_SIZE,
             &mut buffer,
             &mut length,
         )
     };
-    if !NT_SUCCESS(status) {
-        return (status, 0);
+    if !NT_SUCCESS(status) || buffer.is_null() {
+        return Err(Status::BufferTooSmall.ntstatus());
     }
     // SAFETY: WDF gave `length` writable bytes at `buffer` (at least the size asked
     // for), the request's until it completes.
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), length) };
-    match reply.encode(out) {
-        Ok(written) => (STATUS_SUCCESS, written),
-        Err(e) => (e.status().ntstatus(), 0),
+    reply.encode(out).map_err(|e| e.status().ntstatus())
+}
+
+/// Answers `IOCTL_VERSION`: a `VersionRequest` or no input. The first request on a
+/// handle fixes its version and records its caller (INTERFACE.md, sections 2 and 11).
+fn version(
+    driver: &ProstirDriver,
+    request: WDFREQUEST,
+    input_length: usize,
+) -> Result<usize, NTSTATUS> {
+    if input_length > 0 {
+        let asked = read::<VersionRequest>(request)?;
+        let handle = handle(request)?;
+        driver
+            .version(handle, &asked, caller(request))
+            .map_err(|s| s.ntstatus())?;
     }
+    let reply = VersionReply {
+        interface_major: interface::INTERFACE_MAJOR,
+        interface_minor: interface::INTERFACE_MINOR,
+        driver_version: crate::DRIVER_VERSION,
+        iddcx_version: iddcx_version(),
+        max_monitors: prostir_display_core::MAX_MONITORS,
+        features: driver.features(),
+    };
+    write(request, &reply)
 }
 
 /// The IddCx version Windows runs (`0x1A80` is 1.10), or 0 if it cannot say.
@@ -141,16 +211,4 @@ fn iddcx_version() -> u32 {
     } else {
         0
     }
-}
-
-/// A decimal number from Cargo's version parts.
-const fn number(digits: &str) -> u16 {
-    let digits = digits.as_bytes();
-    let mut n = 0;
-    let mut i = 0;
-    while i < digits.len() {
-        n = n * 10 + (digits[i] - b'0') as u16;
-        i += 1;
-    }
-    n
 }

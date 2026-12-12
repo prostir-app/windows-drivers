@@ -131,4 +131,28 @@ macro_rules! call_iddcx {
     }};
 }
 
-pub(crate) use call_iddcx;
+/// [`call_iddcx!`] for a function that returns nothing: `true` if it was called,
+/// `false` if Windows' IddCx does not have it.
+macro_rules! call_iddcx_void {
+    ($name:ident $(, $arg:expr)* $(,)?) => {{
+        let index = $crate::iddcx::functions::$name::INDEX;
+        if $crate::iddcx::function_available(index) {
+            let entry = $crate::iddcx::function_entry(index);
+            match ::core::mem::transmute::<
+                $crate::iddcx::PFN_IDD_CX,
+                $crate::iddcx::functions::$name::Pfn,
+            >(entry)
+            {
+                Some(function) => {
+                    function($crate::iddcx::driver_globals() $(, $arg)*);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        }
+    }};
+}
+
+pub(crate) use {call_iddcx, call_iddcx_void};
