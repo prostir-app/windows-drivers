@@ -79,9 +79,22 @@ cargo run -p prostir-display-test -- list   # the interface, Prostir's monitors,
 ```
 
 `all` checks `VERSION`, `ADD` with the mode and EDID name, bad requests, `UPDATE_MODE`,
-a 144 Hz mode, two handles, a killed process, the limit of 16 and `REMOVE`, and removes
-every monitor it made. It extends the desktop once (as Win+P's Extend does) to place a
-monitor after a mode change.
+a 144 Hz mode, two handles, a killed process, handles opened for reading and the limit
+per user, the limit of 16 and `REMOVE`, and removes every monitor it made. It extends
+the desktop once (as Win+P's Extend does) to place a monitor after a mode change.
+
+### Removing the driver from a test machine
+
+From an administrator prompt:
+
+1. `pnputil /enum-drivers`, then for each package whose provider is Prostir:
+   `pnputil /delete-driver oemNN.inf /uninstall /force`. This also removes the
+   Prostir Display device.
+2. Remove the test certificate you signed with from the certificate stores you added it
+   to (`certlm.msc`: Trusted Root Certification Authorities and Trusted Publishers;
+   `certmgr.msc`: Personal).
+3. If you turned test signing on for this: `bcdedit /set testsigning off`, then
+   restart.
 
 ## Documents
 

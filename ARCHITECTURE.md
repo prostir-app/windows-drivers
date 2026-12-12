@@ -62,7 +62,8 @@ the drivers share with the program.
 |---|---|---|
 | The adapter: started or not, its `IDDCX_ADAPTER`, its LUID | `core::Table`, in the WDF device context | `EvtDeviceD0Entry`, `EvtIddCxAdapterInitFinished`, `EvtDeviceD0Exit` |
 | Monitors: id, owning handle, serial, mode, name, flags, `ConnectorIndex`, `IDDCX_MONITOR`, CCD ids | `core::Table` | The IOCTL dispatch (`ADD`, `UPDATE_MODE`, `REMOVE`), handle cleanup, the session gate, adapter restart |
-| Handles: version and minor, user and session (from the first `VersionRequest`), pending `WAIT_EVENT` calls; at most 64 | `core::Table`, keyed by `WDFFILEOBJECT` | The IOCTL dispatch, handle cleanup |
+| Handles: version and minor, user and session (from the first `VersionRequest`), pending `WAIT_EVENT` calls; only handles opened for writing, at most 64 and 8 per user | `core::Table`, keyed by `WDFFILEOBJECT` | The IOCTL dispatch, handle cleanup and close |
+| Whether a handle was opened for writing | The `WDFFILEOBJECT`'s context, set by `EvtDeviceFileCreate` from the create request's desired access | Written once, before any call on the handle |
 | Render GPU preference | `core::Table` | `SET_RENDER_ADAPTER` |
 | A handle's undelivered events | `core::Events`, one per handle | Frame threads and the table write; `WAIT_EVENT` and cleanup read |
 | A monitor's swap chain, D3D11 device, texture ring, generation, frame numbers, keys | That monitor's frame thread, alone | The frame thread; others only signal its stop event |
@@ -93,7 +94,7 @@ convention (`__stdcall` exists only on 32-bit x86). `DriverEntry`, exported by n
 | `DriverEntry`, `EvtDriverDeviceAdd` | WDF, once | Device, file object callbacks, IddCx config, device interface. | Short work only. |
 | `EvtDeviceD0Entry` | WDF power | `IddCxAdapterInitAsync` with `MaxMonitorsSupported` = 16. | No. |
 | `EvtIddCxAdapterInitFinished` | IddCx | Marks the adapter started; after a restart, makes the open handles' monitors again. | No. |
-| `EvtDeviceD0Exit` | WDF power | Marks the adapter stopped. | No. |
+| `EvtDeviceD0Exit` | WDF power | Marks the adapter stopped, then waits for the calls into IddCx already running (`core`'s count of calls in flight): Windows destroys the adapter and its monitors after it returns. Each such call checks under the table lock that its adapter still runs. | Only for those calls. |
 | `EvtIddCxDeviceIoControl` | IddCx's queue | Validates and runs a call, or parks a `WAIT_EVENT`. | No: it completes or parks the request and returns. Whether IddCx calls it in parallel is To check (O4). |
 | `EvtIddCxParseMonitorDescription` | IddCx | Reads the one mode from the EDID bytes it is given: the detailed timing, or for a mode the detailed timing cannot hold the DisplayID block. | No; it needs no lock. |
 | `EvtIddCxMonitorGetDefaultDescriptionModes` | IddCx | None: every monitor has an EDID. | No. |
@@ -101,7 +102,9 @@ convention (`__stdcall` exists only on 32-bit x86). `DriverEntry`, exported by n
 | `EvtIddCxAdapterCommitModes` | IddCx | Accepts. | No. |
 | `EvtIddCxMonitorAssignSwapChain` | IddCx | Starts the monitor's frame thread. | No. |
 | `EvtIddCxMonitorUnassignSwapChain` | IddCx | Signals the frame thread to stop and joins it. | Only for the join, which is bounded: the frame thread waits at most 100 ms at a time. |
+| `EvtDeviceFileCreate` | WDF, when a handle opens | Marks the handle if it was opened for writing. | No. |
 | `EvtFileCleanup` | WDF, when a handle closes | Removes the handle's monitors and cancels its pending calls. | Only on `IddCxMonitorDeparture`. |
+| `EvtFileClose` | WDF, after every call on the handle ended | The same as cleanup again, for what a call still running at cleanup added (a `VERSION`, an `ADD`). | Only on `IddCxMonitorDeparture`. |
 | Frame thread | The driver's, one per assigned swap chain, MMCSS "Distribution" | Drains the swap chain, copies frames, reads the cursor, posts events. | Waits on its stop event, the next-surface event and the cursor event, with a timeout. Never on the program. |
 
 A panic anywhere aborts the driver host (`panic = "abort"`). That is the backstop, not a
@@ -398,3 +401,11 @@ depends on it is merged.
     them only in DisplayID, and the base block's detailed timing is 1080p at 60 Hz
     (#3). Seen on a real PC (#3): 2560x1440 at 144 Hz is on the desktop at 143.998 Hz;
     the other modes are not checked yet.
+19. The I/O queue and power: whether IddCx's queue keeps dispatching calls while the
+    device leaves D0 (sleep, a driver update), and whether a call into IddCx that is
+    running then (`IddCxMonitorCreate`, `IddCxMonitorDeparture`) returns, so that
+    `EvtDeviceD0Exit`'s wait ends. Not seen yet: a device restart with a handle open is
+    vetoed (Windows asks for a reboot), so only sleep reaches `D0Exit` with monitors.
+20. Whether `EvtDeviceFileCreate`'s request gives the desired access under UMDF. Seen on
+    a real PC (#3): yes; a handle opened with `GENERIC_READ` only gets no state, and
+    Windows refuses its `ADD` with `ERROR_ACCESS_DENIED`.

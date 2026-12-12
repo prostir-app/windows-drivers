@@ -93,6 +93,11 @@ green" only after every job has passed.
   from INTERFACE.md, never from memory.
 - **A fact about IddCx or UMDF that only a real PC confirms** goes on ARCHITECTURE.md's
   "Open" list, and code that depends on it waits for the check.
+- **The documents describe how things are now.** ARCHITECTURE.md, INTERFACE.md and the
+  README are kept true in the same branch: when a change makes one wrong, or a check
+  answers something listed as open, fix the text there. Writing down a fact needs
+  nobody's leave; changing a decision (the interface, security, what the design leaves
+  in or out) is agreed with the maintainer first.
 - **One topic per branch**, and every fix with a test that fails without it.
 - **Claim the issue** with `/take <time>` on a line of its own before you start, as
   Prostir's CONTRIBUTING.md, "Taking an issue", says. `/drop` gives it back.

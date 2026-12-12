@@ -344,8 +344,11 @@ Input: `VersionRequest`, or none. Output: `VersionReply`, at least 32 bytes.
   missing because Windows' IddCx is too old (`FEATURE_HDR10` needs 1.10).
 - `iddcx_version` is informational: the program uses `features`, not this number, to
   decide what to do.
-- A handle's state is made at its first successful `VersionRequest`. When 64 handles
-  (`MAX_HANDLES`) already have one, that `VERSION` gets `STATUS_QUOTA_EXCEEDED`.
+- A handle opened for writing gets its state at its first successful
+  `VersionRequest`. When 64 handles (`MAX_HANDLES`) already have one, or 8
+  (`MAX_HANDLES_PER_USER`) of the caller's user, that `VERSION` gets
+  `STATUS_QUOTA_EXCEEDED`. A handle opened for reading only gets the reply and no state
+  (section 11).
 
 ### ADD
 
@@ -386,8 +389,9 @@ Input: `UpdateModeRequest`. Output: none.
 The monitor keeps its id, serial and place; only its one mode changes. The same mode
 rules as `ADD` apply. A monitor the handle does not own gets `STATUS_NOT_FOUND`. The
 call returns when the driver has told Windows of the new mode; new textures follow as a
-`Textures` event once Windows uses it. Whether Windows takes the new mode without the
-program setting it through CCD is To check on a real PC.
+`Textures` event once Windows uses it. On a real PC and on the CI runner, Windows put
+the monitor back on the desktop at the new mode, in its place, without the program
+setting it through CCD.
 
 ### REMOVE
 
@@ -537,6 +541,7 @@ The program draws it from `Cursor` events and shapes.
 | Monitors, all handles together | 16 | `MAX_MONITORS` (driver), `max_monitors` |
 | Pending `WAIT_EVENT` per handle | 8 | `WAIT_EVENT_MAX_PENDING` |
 | Handles with a version, all users together | 64 | `MAX_HANDLES` |
+| Handles with a version, one user | 8 | `MAX_HANDLES_PER_USER` |
 | Width | 640 to 16384 px | `MIN_WIDTH`, `MAX_SIDE` |
 | Height | 480 to 16384 px | `MIN_HEIGHT`, `MAX_SIDE` |
 | Refresh rate | 1000 to 500000 mHz | `MIN_REFRESH_MHZ`, `MAX_REFRESH_MHZ` |
@@ -587,7 +592,7 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   | Caller | Outcome |
   |---|---|
   | A process of the console user, medium integrity or higher | Opens for reading and writing; every call. |
-  | A low integrity process | The device's default integrity label refuses writing up, so it opens for reading only and can call `VERSION` alone. |
+  | A low integrity process | The device's default integrity label refuses writing up, so it opens for reading only and can call `VERSION` alone; it gets no state. |
   | An AppContainer or a restricted token | The SDDL grants no AppContainer SID or restricting SID: the open is refused. |
   | A user of another session (Remote Desktop, a user switched away) | Opens, but the session gate leaves `VERSION` and `WAIT_EVENT`, which brings nothing without monitors. |
   | A service other than SYSTEM, a network logon | The open is refused. |
@@ -624,8 +629,13 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
 - **Input.** Every length is checked against the buffer before a byte is read, every
   field against its range, and the name byte by byte. Nothing is allocated from a size
   the program sent.
-- **Denial of service.** At most 64 handles get state, made at their first
-  `VersionRequest`; a handle's event space, of fixed size, is made only at its first
+- **Denial of service.** Only a handle opened for writing gets state, made at its first
+  `VersionRequest`: at most 64 such handles in all, and 8 of one user (the user read
+  from the token, as above). Windows itself refuses every call but `VERSION` on a handle
+  without write access, by the access bits of the codes. So a low integrity process
+  cannot use up the places, and one user cannot take them all from another. Eight
+  leaves Prostir room for a restart that overlaps the old process, and for a test tool
+  beside it. A handle's event space, of fixed size, is made only at its first
   `ADD`, which only the console session can do. One console user can make up to 16
   monitors and keep up to 8 calls pending per handle. A user who fills the 16 monitors
   keeps other handles of the same session from adding more; other sessions cannot add
@@ -639,4 +649,9 @@ which it could already capture. An administrator can do anything on the PC.
 
 ## 12. Versions of this document
 
-- 1.0 (not released yet): the first version.
+- 1.0 (not released yet): the first version. Amended before release: only a handle
+  opened for writing gets state, and one user gets at most 8 (`MAX_HANDLES_PER_USER`).
+
+This build of the driver (#3) answers `WAIT_EVENT` and `CURSOR_SHAPE` with
+`STATUS_NOT_IMPLEMENTED` until #4 adds them. That is a fact of this build, not part of
+1.0, and no driver ships to people before #4.
