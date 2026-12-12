@@ -127,7 +127,9 @@ never panics (section 9).
    mode and the other sizes (Listed modes, below), `QueryTargetModes` the current one.
    The table now holds the monitor and the call answers `AddReply`. Windows may assign a
    swap chain already during the arrival (a place it remembered for the serial); the
-   monitor's events are then held until the reply is out.
+   monitor's events are then held until the `ADD` is about to answer. The reply may
+   still reach the program after them, so the program holds events of an id it does
+   not know yet (the owner's decision on #10).
 4. **Placed.** The program adds the monitor to the desktop through CCD. Windows commits
    the mode (`CommitModes`) and assigns a swap chain.
 5. **Active.** `AssignSwapChain` starts the frame thread, which makes the textures and
@@ -206,15 +208,21 @@ The frame thread of a monitor:
    `RenderAdapterLuid`) and gives it to the swap chain (`IddCxSwapChainSetDevice`).
 2. At the first frame, makes three textures of the frame's size in
    `DXGI_FORMAT_B8G8R8A8_UNORM`, shared with named NT handles and a keyed mutex, each with
-   a security descriptor that lets in the handle's user alone (one ACE, `GENERIC_ALL`)
-   and a name `Global\Prostir-` and 128 random bits from `BCryptGenRandom`
+   a security descriptor that lets in the handle's user alone (one ACE granting
+   `DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE` only, and a Medium mandatory
+   label with no-read-up and no-write-up that keeps out Low integrity processes; the
+   owner's decision on #10) and a name `Global\Prostir-` and 128 random bits from `BCryptGenRandom`
    (INTERFACE.md, section 7). The user's SID is the one the handle recorded from its
    token at its first `VersionRequest` (section 9). It sends `Textures` with a new
    generation. A frame of another size makes a new set; a frame in a format that does
    not copy into it (not `B8G8R8A8`) is drained and not copied.
 3. Waits for a new surface (`IddCxSwapChainReleaseAndAcquireBuffer`; on `E_PENDING` it
    waits on the next-surface event, the cursor event and its stop event).
-4. Takes a texture by the key rules of INTERFACE.md, section 7 (a free one, or the oldest
+4. Checks the session gate (`core`'s `may_copy`): when it is closed, it closes the
+   textures, copies nothing (a process of the session that left may still have them
+   open) and queues the session work item; if the gate opens again, the next frame
+   makes a new set. Then it takes a texture by the key rules of INTERFACE.md, section 7
+   (a free one, or the oldest
    unread one; none means the frame is dropped), checking `AcquireSync`'s code against
    `S_OK` itself, since `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes; copies the
    surface into it on the GPU,
@@ -231,16 +239,21 @@ cursors) unless the monitor was added with `ADD_CURSOR_IN_FRAME`. On the cursor 
 calls `IddCxMonitorQueryHardwareCursor2` (or the first version, where IddCx lacks the
 second), keeps a changed shape as the monitor's current shape with a new id, and posts a
 `Cursor` event. Its `X` and `Y` are the top left of the cursor image, passed on as they
-are. What happens to a cursor larger than 256 by 256 is To check (O9).
+are. A shape larger than 256 by 256 is not kept and drops the old one, and the events
+say hidden with shape id 0 until a shape that fits comes. What Windows does with a
+cursor larger than 256 by 256 is To check (O9).
 
 **Events.** A frame thread posts through `core`, which checks the session gate and
 merges the event into the handle's space under the table's lock (INTERFACE.md, section
 6). If the handle has a `WAIT_EVENT` waiting in the driver's manual queue, the poster
 then takes waiting calls out by the handle's file object
 (`WdfIoQueueRetrieveRequestByFileObject`) and completes each with the next event, or
-puts it back (`WdfRequestRequeue`) when none is left. A `WAIT_EVENT` that finds no event
-is forwarded into that queue (`WdfRequestForwardToIoQueue`), then delivery runs once,
-for an event posted meanwhile. When the gate fails, the frame thread posts nothing and
+puts it back (`WdfRequestRequeue`) when none is left. A call outside the queue is not
+found by a delivery on another thread, so after putting a call back delivery looks
+again, and goes on while the handle has an event or has closed; the loop is `core`'s
+`deliver`, over a `Waiting` queue that the tests fake. A `WAIT_EVENT` that finds no
+event is forwarded into that queue (`WdfRequestForwardToIoQueue`), then delivery runs
+once, for an event posted meanwhile. When the gate fails, the frame thread posts nothing and
 queues the session work item (section 3).
 
 **Desktop Duplication** stays the program's fallback and its path for physical screens;
@@ -259,7 +272,7 @@ a GitHub Windows runner (section 7); "PC" means only a real PC shows it.
 | **Prostir hangs** (reads no events) | Keeps draining, drops frames, merges events in the fixed space. Nothing grows. | Nothing. | Unit: the event space stays bounded under a flood. |
 | **The driver host crashes** | UMDF restarts it a limited number of times (To check: O6); every monitor is gone. | Its calls fail; it waits for the interface to come back (`CM_Register_Notification`), opens it, sends `VERSION` and `SET_RENDER_ADAPTER`, and adds its monitors one by one. If it does not come back, physical screens only, and it says why. | Runner: end the driver host with `taskkill`, see the interface return and a new `ADD` work. PC: the same while streaming. |
 | **Sleep, hibernation, Modern Standby** | Windows unassigns the swap chains; `EvtDeviceD0Exit`. On resume, if the adapter started again, the driver makes the open handles' monitors again with the same ids, serials and connector indexes, and sends `Arrived`, then `Textures` (To check: O7). A monitor it cannot make again gets `Gone` with `GONE_FAILED`. | Pauses the streams; on `Arrived` places the monitor again; on `Textures` opens them and starts with a keyframe. | Unit: an adapter stop and start keeps ids and serials and sends `Arrived` then `Textures`. PC only for the real thing. |
-| **Fast user switching** | The session gate: no frames, cursor or textures for a handle whose session left the console; its monitors removed with `Gone` and `GONE_SESSION`. `ADD` from a session that is not the console's is refused. | Removes its monitors when its session leaves the console, adds them back on return. | Unit: the gate with a fake session source. PC: switch users while streaming (O12). |
+| **Fast user switching** | The session gate: no frames, cursor or textures for a handle whose session left the console; its monitors removed with `Gone` and `GONE_SESSION`. `ADD` from a session that is not the console's is refused. | Removes its monitors when its session leaves the console, adds them back on return. | Unit: the gate with a fake session source, and no frame written or textures made once it closes. PC: switch users while streaming (O12). |
 | **GPU reset or GPU driver update** | The device is lost: the frame thread stops on the first device error or `WAIT_ABANDONED`, Windows unassigns and assigns a new swap chain (To check: O13), and the driver makes new textures with a new generation, maybe on a new LUID. | Opens the new textures, restarts the encoder with a keyframe. | PC: `dxcap -forcetdr`; runner if the basic render adapter allows it. |
 | **The GPU changes on a laptop with two GPUs** | `SET_RENDER_ADAPTER` calls `IddCxAdapterSetRenderAdapter`; Windows moves the swap chains (To check: O14). The next `Textures` names the GPU they are on, even if Windows chose another. | Opens the textures on a D3D11 device of that GPU. | Unit: the preference is kept and applied. PC: a laptop with two GPUs. |
 | **Textures cannot be made** (out of memory, a GPU without shared NT handles) | The frame thread keeps draining the swap chain without copying, sends no `Textures` and no `Frame`, and tries again at the next swap chain. | With no `Textures` 2 s after placing a monitor, it uses Desktop Duplication for that monitor. | Not yet: it needs a GPU without shared NT handles, or a way to make the creation fail. |
@@ -269,17 +282,20 @@ a GitHub Windows runner (section 7); "PC" means only a real PC shows it.
 
 ### When IddCx does not pass the file cleanup
 
-The design depends on `EvtFileCleanup` being called when a handle closes (To check: O2).
-If IddCx keeps it for itself, the fallback is already in the design: each `WAIT_EVENT`
-is forwarded from IddCx's queue into a manual queue that the driver owns
-(`WdfRequestForwardToIoQueue`), which also keeps IddCx's queue free. WDF cancels those
-requests when the handle closes or its process ends, and the driver takes the
-cancellation of a handle's `WAIT_EVENT` as the handle being gone, and removes its
-monitors. That is why the program keeps at least two `WAIT_EVENT` pending, never cancels
-one itself, and binds its handle to an I/O completion port: Windows also cancels a
-thread's pending calls when the thread ends, unless the handle is bound to a completion
-port. Whether the forward and the cancellation work as written is To check (O3); a runner
-test sends `WAIT_EVENT` from a thread that then ends, and checks that the monitors stay.
+The design depends on `EvtFileCleanup` being called when a handle closes, and on a real
+PC IddCx passes it (O2, seen in #3): the driver removes a handle's monitors there, and
+cancels its waiting `WAIT_EVENT` calls. A `WAIT_EVENT` cancelled otherwise (its thread
+ended without a completion port, or the program cancelled it) only stops counting as
+pending; the driver does not take it as the handle closing. Each `WAIT_EVENT` is
+forwarded from IddCx's queue into a manual queue that the driver owns
+(`WdfRequestForwardToIoQueue`), which keeps IddCx's queue free. If a later IddCx kept the
+file cleanup for itself, the fallback would be to take the cancellation of a handle's
+`WAIT_EVENT` as the handle being gone and remove its monitors; that is why the program
+keeps at least two `WAIT_EVENT` pending, never cancels one itself, and binds its handle
+to an I/O completion port, since Windows cancels a thread's pending calls when the
+thread ends unless the handle is bound to one. The forward and the cancellation work as
+written (O3, seen in #4); a runner test sends `WAIT_EVENT` from a thread that then ends,
+and checks that an event still comes on them.
 
 ## 7. Tests
 
@@ -302,7 +318,9 @@ major; add, update, remove; another handle's monitor; bad input; closing a handl
 ending its process, with CCD checked; `WAIT_EVENT` (its limit, calls sent from a thread
 that then ends, cancellation when the handle closes); a frame drawn on a monitor and
 read from the shared textures by name, and a held texture that gets no frame (seen on
-`windows-latest`, #4); a cursor move that arrives with its shape and brings no frame,
+`windows-latest`, #4); a texture opened by name from another process of the user, and
+refused to one at Low integrity; output buffers over the limits of `WAIT_EVENT` and
+`CURSOR_SHAPE`; a cursor move that arrives with its shape and brings no frame,
 only where Windows shows a cursor: on the runner it shows none. Still to add: end the driver host
 and check that the interface returns; open from a low integrity process, an
 AppContainer, a restricted token and with a name after the interface's path
@@ -434,7 +452,8 @@ depends on it is merged.
    `OpenSharedResourceByName` (prostir-app/prostir#472). Seen on a real PC (#4): yes,
    all three, read and write, on a D3D11 device of the GPU the event names; a frame
    drawn on the monitor is in them, and the keyed mutex keeps a held texture unwritten.
-   The same on the CI runner's basic render adapter.
+   The same on the CI runner's basic render adapter. With the Medium label (#10),
+   another process of the user opens a texture and a Low integrity one is refused.
 9. The hardware cursor: when it may be set up, and what happens to a cursor larger than
    256 by 256. Seen on a real PC (#4): set up when the swap chain is assigned, it works;
    a cursor move gives a position and no frame, and the position plus the shape's hot

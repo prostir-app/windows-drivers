@@ -25,6 +25,13 @@ speaks (INTERFACE.md).
   own layer: `WAIT_EVENT` with `Textures`, `Frame`, `Cursor`, `Arrived` and `Gone`
   events, and `CURSOR_SHAPE`. It offers `FEATURE_FRAMES` and `FEATURE_HARDWARE_CURSOR`.
 - Control interface 1.0, amended before release: a newer `Arrived` replaces an
-  undelivered older one; a monitor's events wait until its `ADD` has answered; a
-  handle's event space has 32 places, and an `ADD` that finds them full gets
-  `STATUS_QUOTA_EXCEEDED`.
+  undelivered older one; the program holds events of a monitor id it does not know yet
+  until that `ADD` answers; a handle's event space has 32 places, and an `ADD` that
+  finds them full gets `STATUS_QUOTA_EXCEEDED`; a texture grants its user read and
+  write only, with a Medium mandatory label that keeps out Low integrity processes.
+- Control interface 1.0, amended before release: `WAIT_EVENT` and `CURSOR_SHAPE` refuse
+  an output buffer longer than 4096 bytes and 512 KiB; a cursor shape larger than 256 by
+  256 gives `Cursor` events with no shape, hidden; the session gate also stops frames
+  being written into the textures.
+- Control interface 1.1: `STATUS_RETRY` for an `ADD` whose handle's event space is
+  full, on a handle of minor 1 or newer.

@@ -139,7 +139,8 @@ A writer of an answer (`VersionReply`, `AddReply`, `UpdateModeReply`, `Event`,
 `CursorShapeReply`):
 
 - MUST accept any output buffer at least as long as the answer's 1.0 size, and MUST
-  refuse a shorter one with `STATUS_BUFFER_TOO_SMALL`.
+  refuse a shorter one with `STATUS_BUFFER_TOO_SMALL`. `WAIT_EVENT` and `CURSOR_SHAPE`
+  also have a longest buffer (section 9); a longer one gets `STATUS_INVALID_PARAMETER`.
 - MUST write whole fields only: the fields that fit whole, in order, with `size` set to
   the bytes written, reported as the call's output length. A field is never cut.
 
@@ -254,7 +255,7 @@ in place (the interface crate has no `unsafe`). Offsets are from the start of th
 | Cursor | 16 | `i32` | `x` | Where the cursor image's top left is, in the monitor's pixels. |
 | | 20 | `i32` | `y` | |
 | | 24 | `u32` | `visible` | 1 shown, 0 hidden. |
-| | 28 | `u32` | `shape_id` | The current shape; 0 if none yet. |
+| | 28 | `u32` | `shape_id` | The current shape; 0 if there is none (none yet, or one the driver does not hand over), and `visible` is then 0. |
 | Textures | 16 | `u32` | `generation` | Counts up from 1 for each new set. |
 | | 20 | `u32` | `format` | The textures' `DXGI_FORMAT`. |
 | | 24 | `Luid` | `adapter_luid` | The GPU the textures are on. |
@@ -296,7 +297,7 @@ major version: the interface GUID, the code of `VERSION`, the first 8 bytes of
 ### Numbers
 
 - The interface has a major and a minor version (`display::INTERFACE_MAJOR`,
-  `display::INTERFACE_MINOR`). This document is 1.0.
+  `display::INTERFACE_MINOR`). This document is 1.1.
 - Every addition raises the minor: a field, a call, a flag, a feature bit, an event kind,
   a reason, an outcome or an error a call may give.
 - A change that the append rule cannot carry raises the major and sets the minor to 0:
@@ -381,8 +382,10 @@ It MUST also refuse:
   `STATUS_NOT_SUPPORTED`;
 - a `serial` that a live monitor of any handle already has:
   `STATUS_OBJECT_NAME_COLLISION`;
-- an `ADD` when `max_monitors` monitors exist, or when the handle's event space is full
-  (section 6): `STATUS_QUOTA_EXCEEDED`;
+- an `ADD` when `max_monitors` monitors exist: `STATUS_QUOTA_EXCEEDED`;
+- an `ADD` when the handle's event space is full (section 6): `STATUS_RETRY` on a handle
+  of minor 1 or newer, `STATUS_QUOTA_EXCEEDED` on a handle of minor 0. The program reads
+  its events, then tries again;
 - an `ADD` that fails the session gate (section 11): `STATUS_ACCESS_DENIED`;
 - an `ADD` while the adapter is not started (at start, during sleep):
   `STATUS_DEVICE_NOT_READY`. The program SHOULD try again after a pause, from 100 ms up
@@ -460,7 +463,9 @@ its first `ADD` on a new handle.
 
 ### WAIT_EVENT
 
-Input: none. Output: `Event`, at least 416 bytes.
+Input: none. Output: `Event`, at least 416 bytes and at most 4096
+(`WAIT_EVENT_OUTPUT_MAX`), since a waiting call's buffer is held in the driver host; a
+longer one gets `STATUS_INVALID_PARAMETER`.
 
 The call stays pending until the handle has an event, then completes with one event
 (section 6). The program MUST keep at least two `WAIT_EVENT` calls pending while it has
@@ -484,7 +489,8 @@ direct buffer gains nothing under UMDF, which copies the data between processes 
 
 - The output buffer MUST be at least `CURSOR_SHAPE_BUFFER` bytes: 32 plus
   256 * 256 * 4, which holds the largest shape the driver accepts. A shorter one gets
-  `STATUS_BUFFER_TOO_SMALL`.
+  `STATUS_BUFFER_TOO_SMALL`, and one longer than 512 KiB (`CURSOR_SHAPE_OUTPUT_MAX`)
+  `STATUS_INVALID_PARAMETER`.
 - The driver keeps only the current shape of each monitor. An `id` that is not the
   current one, or a monitor the handle does not own, gets `STATUS_NOT_FOUND`; the
   program waits for the next `Cursor` event.
@@ -494,8 +500,9 @@ direct buffer gains nothing under UMDF, which copies the data between processes 
 ### Kinds
 
 - **Textures** (`EVENT_TEXTURES`): the monitor has a new set of three textures. It comes
-  when Windows gives the monitor a swap chain: at the start, after a mode change, a GPU
-  reset or a change of GPU. `generation` counts up. The program MUST open the new
+  with the first frame of each swap chain Windows gives the monitor (at the start, after
+  a mode change, a GPU reset or a change of GPU), before that frame's `Frame`, since the
+  frame gives the size; and with a frame of another size. `generation` counts up. The program MUST open the new
   textures and close those of older generations (section 7).
 - **Frame** (`EVENT_FRAME`): a new frame is in texture `slot` of generation
   `generation`, with key `number` (section 7).
@@ -523,12 +530,15 @@ The driver keeps a handle's events in a fixed space and never waits for the prog
 - A newer `Arrived` replaces an undelivered older one of the same monitor: the newest
   CCD ids count.
 - `Textures`, `Arrived` and `Gone` are never dropped otherwise.
-- A monitor's events wait until its `ADD` has answered, so that the program knows the
-  id first (Windows may give the monitor a swap chain while it makes it).
+- A monitor's events can reach the program before its `ADD` answers (Windows may give
+  the monitor a swap chain while it makes it, and a completion port keeps no order). The
+  program MUST hold events for a monitor id it does not know yet until that `ADD`
+  answers. The driver holds them until the `ADD` is about to answer, which makes this
+  rare, but does not promise the order (the owner's decision on #10).
 - The space has 32 places (twice `max_monitors`). A monitor takes one from its `ADD`
   until it is removed, or until its `Gone` is delivered. A program that reads no events
-  while its monitors fail fills them, and its next `ADD` gets `STATUS_QUOTA_EXCEEDED`
-  until it reads them.
+  while its monitors fail fills them, and its next `ADD` gets `STATUS_RETRY` (on a
+  handle of minor 0, `STATUS_QUOTA_EXCEEDED`) until it reads them.
 - Events of different monitors take turns. `Gone`, `Arrived` and `Textures` go before
   `Cursor`, and `Cursor` before `Frame`.
 
@@ -546,8 +556,10 @@ old frame from a new one.
   can at least be bound as a shader resource.
 - The names are opaque to the program: at most 63 UTF-16 units and a zero. Each starts
   with `Global\`, because the driver host runs in session 0 and the program in the
-  user's session. The driver MUST make them unguessable (a random part of at least 64
-  bits) and give access only to the handle's user (section 11). Such names open in the
+  user's session. The driver makes them hard to guess (a random part of at least 64
+  bits), but a name is not a secret: the barrier is each texture's security descriptor,
+  which gives only the handle's user read and write of the shared resource, and its
+  Medium mandatory label (section 11). Such names open in the
   user's session: seen on a real PC (#4).
 - The program opens each texture with `ID3D11Device1::OpenSharedResourceByName`, read
   and write access, on a D3D11 device made on the adapter with `Textures.adapter_luid`.
@@ -584,8 +596,10 @@ The program draws it from `Cursor` events and shapes.
 
 - `x` and `y` are where the cursor image's top left is on the monitor, as IddCx gives
   them in `IDARG_OUT_QUERY_HWCURSOR`; they can be negative. The hot spot is in the shape.
-- Shapes are at most 256 by 256 pixels. What Windows does with a larger cursor (draw it
-  into the frames) is To check on a real PC.
+- Shapes are at most 256 by 256 pixels. A larger shape is not handed over, and the old
+  one is dropped: until a shape that fits comes, `Cursor` events say hidden, with
+  `shape_id` 0, so that no stale shape is drawn. What Windows does with a larger cursor
+  (draw it into the frames) is To check on a real PC.
 - `CURSOR_ALPHA` pixels are 32-bit BGRA with alpha. `CURSOR_MASKED_COLOR` pixels are
   32-bit BGRA whose alpha byte is a mask (section 3, constants). The driver converts
   IddCx's shape types to these two numbers: it maps each type by its name and does not
@@ -607,6 +621,8 @@ The program draws it from `Cursor` events and shapes.
 | Texture name | 64 UTF-16 units, the zero included | `TEXTURE_NAME_MAX` |
 | Cursor shape | 256 x 256 px | `CURSOR_MAX_SIDE` |
 | `CURSOR_SHAPE` output buffer | at least 262176 bytes | `CURSOR_SHAPE_BUFFER` |
+| `CURSOR_SHAPE` output buffer | at most 524288 bytes | `CURSOR_SHAPE_OUTPUT_MAX` |
+| `WAIT_EVENT` output buffer | at most 4096 bytes | `WAIT_EVENT_OUTPUT_MAX` |
 
 The program keeps its own, lower limits (6 monitors, or 10 with "No limits"). Raising
 `MAX_MONITORS` needs a driver release, because IddCx fixes it when the adapter starts.
@@ -618,7 +634,7 @@ The driver completes a failed call with an `NTSTATUS`. The program sees it from
 
 | Status | Win32 error | When |
 |---|---|---|
-| `STATUS_INVALID_PARAMETER` | `ERROR_INVALID_PARAMETER` (87) | Malformed input: a wrong `size`, a value out of range, a bad name. |
+| `STATUS_INVALID_PARAMETER` | `ERROR_INVALID_PARAMETER` (87) | Malformed input: a wrong `size`, a value out of range, a bad name, an output buffer longer than the call's limit (section 9). |
 | `STATUS_BUFFER_TOO_SMALL` | `ERROR_INSUFFICIENT_BUFFER` (122) | The output buffer is shorter than the answer's 1.0 size. |
 | `STATUS_INVALID_DEVICE_REQUEST` | `ERROR_INVALID_FUNCTION` (1) | An unknown call code. |
 | `STATUS_INVALID_DEVICE_STATE` | `ERROR_BAD_COMMAND` (22) | No successful `VERSION` of the same major on this handle. |
@@ -630,6 +646,7 @@ The driver completes a failed call with an `NTSTATUS`. The program sees it from
 | `STATUS_DEVICE_NOT_READY` | `ERROR_NOT_READY` (21) | The adapter is not started. |
 | `STATUS_CANCELLED` | `ERROR_OPERATION_ABORTED` (995) | A pending `WAIT_EVENT` ended because the handle closed. |
 | `STATUS_UNSUCCESSFUL` | `ERROR_GEN_FAILURE` (31) | Windows refused the monitor. |
+| `STATUS_RETRY` | `ERROR_RETRY` (1237) | Since 1.1: `ADD` on a handle whose event space is full; read the events, then try again. |
 
 Any other error means the driver host stopped or the device went away. The program MUST
 then treat the handle as lost: close it, wait for the interface to come back, and add its
@@ -668,10 +685,12 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   `VersionRequest`, which comes before `SET_RENDER_ADAPTER` and `ADD`. The driver refuses
   `ADD`, `UPDATE_MODE` and `SET_RENDER_ADAPTER` with `STATUS_ACCESS_DENIED` unless the
   caller is the handle's user, in the handle's session, and that session equals
-  `WTSGetActiveConsoleSessionId()`. It checks the console session again before every
-  `Frame`, `Cursor` and `Textures` event: when the handle's session is no longer the
-  console session, it sends no more of them, removes the handle's monitors and sends
-  `Gone` with `GONE_SESSION`. The program also removes its monitors itself when its
+  `WTSGetActiveConsoleSessionId()`. It checks the console session again before it writes
+  a frame into a texture or makes textures, and before every `Frame`, `Cursor` and
+  `Textures` event: when the handle's session is no longer the console session, it
+  writes no more frames into the textures it shared (a process of the old session may
+  still have them open), sends no more of those events, removes the handle's monitors
+  and sends `Gone` with `GONE_SESSION`. The program also removes its monitors itself when its
   session leaves the console and adds them back on return; the driver's check holds even
   when a program does not. To check on a real PC: identification gives the token's user
   and session, and the console session changes before the next user's desktop reaches
@@ -680,9 +699,16 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   `STATUS_NOT_FOUND`, the same answer as an id that never existed. Only the serial
   number check (`STATUS_OBJECT_NAME_COLLISION`) shows that some live monitor has a
   serial; serial numbers are screen ids, not secrets.
-- **Textures.** Each texture's name has a random part, so another process can neither
-  guess it nor make an object of that name first. Its security descriptor gives access
-  to the handle's user alone, read from the token as above.
+- **Textures.** A texture's name is not a secret: it travels in events, and a process
+  that learns it must still pass the texture's security descriptor. The descriptor's
+  DACL has one ACE, for the handle's user, read from the token as above, granting
+  `DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE` and nothing more (no
+  `WRITE_DAC`, no `DELETE`). Its SACL has a Medium mandatory label with no-read-up and
+  no-write-up, so a process of the same user at Low integrity (a sandboxed browser tab,
+  for example) cannot open the texture, not even for reading. Seen on a real PC (#10):
+  another process of the user opens a texture, a Low integrity one is refused. The
+  name's random part keeps another process from making an object of that name first
+  (the owner's decision on #10).
 - **Input.** Every length is checked against the buffer before a byte is read, every
   field against its range, and the name byte by byte. Nothing is allocated from a size
   the program sent.
@@ -715,6 +741,14 @@ which it could already capture. An administrator can do anything on the PC.
   (`UPDATE_OLD_MODE_RESTORED`, a success); the monitor keeps its place only in place;
   an unknown outcome reads as `UPDATE_MADE_AGAIN`.
 
-  Amended again before release: a newer `Arrived` replaces an undelivered older one; a
-  monitor's events wait until its `ADD` has answered; a handle's event space has 32
-  places, and an `ADD` that finds them full gets `STATUS_QUOTA_EXCEEDED`.
+  Amended again before release: a newer `Arrived` replaces an undelivered older one; the
+  program holds events of a monitor id it does not know yet until that `ADD` answers; a
+  handle's event space has 32 places, and an `ADD` that finds them full gets
+  `STATUS_QUOTA_EXCEEDED`; a texture's security descriptor grants read and write of the
+  shared resource only, with a Medium mandatory label. `WAIT_EVENT`
+  and `CURSOR_SHAPE` refuse an output buffer longer than 4096 bytes and 512 KiB; a
+  cursor shape larger than 256 by 256 gives `Cursor` events with no shape, hidden; the
+  session gate also stops frames being written into the textures.
+- 1.1 (not released yet): `STATUS_RETRY` for an `ADD` whose handle's event space is
+  full, on a handle of minor 1 or newer; a handle of minor 0 keeps getting
+  `STATUS_QUOTA_EXCEEDED` there.
