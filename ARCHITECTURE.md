@@ -321,11 +321,10 @@ that then ends, cancellation when the handle closes); a frame drawn on a monitor
 read from the shared textures by name, and a held texture that gets no frame (seen on
 `windows-latest`, #4); a texture opened by name from a Medium integrity process of the
 user, and refused to one at Low integrity; output buffers over the limits of `WAIT_EVENT` and
-`CURSOR_SHAPE`; a cursor move that arrives with its shape and brings no frame,
+`CURSOR_SHAPE`; an open with a name after the interface's path, refused (#9); a cursor move that arrives with its shape and brings no frame,
 only where Windows shows a cursor: on the runner it shows none. Still to add: end the driver host
 and check that the interface returns; open from a low integrity process, an
-AppContainer, a restricted token and with a name after the interface's path
-(INTERFACE.md, section 11); ARM64.
+AppContainer and a restricted token (INTERFACE.md, section 11); ARM64.
 
 **Only a real PC:** frames and the cursor on a real GPU, sleep, hibernation and Modern Standby, a GPU
 reset, fast user switching, a laptop with two GPUs, integrated graphics (Intel, AMD),
@@ -363,8 +362,10 @@ ownership, texture names, limits. How the code keeps it:
 
 - **INF.** It sets the SDDL `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)`, `DeviceCharacteristics`
   `0x100` (`FILE_DEVICE_SECURE_OPEN`) and `UmdfImpersonationLevel = Identification`.
-  `EvtDeviceFileCreate` refuses an open with a name after the interface's path. Whether
-  these work under UMDF and IddCx is To check (O10).
+  `EvtDeviceFileCreate` refuses an open with a name after the interface's path
+  (`WdfFileObjectGetFileName` gives a name) with `STATUS_OBJECT_NAME_NOT_FOUND`; seen on
+  a real PC and the runner (#9). Whether the rest works under UMDF and IddCx is To
+  check (O10).
 - **Who calls.** On every gated call and at the first `VersionRequest`, the driver calls
   `WdfRequestImpersonate` at `SecurityIdentification` and reads `TokenUser` and
   `TokenSessionId` from the token (To check: O11). It never looks up the calling process
@@ -462,8 +463,8 @@ depends on it is merged.
    spot is where the cursor points. On the CI runner Windows shows no cursor, and no cursor
    event comes. A larger cursor is not checked yet.
 10. The INF's security: whether the SDDL hinders IddCx or the display stack; whether
-    UMDF applies `FILE_DEVICE_SECURE_OPEN` and lets `EvtDeviceFileCreate` refuse a
-    trailing name; that a low integrity process opens for reading only, and an
+    UMDF applies `FILE_DEVICE_SECURE_OPEN`; `EvtDeviceFileCreate` refuses a trailing
+    name (seen, #9); that a low integrity process opens for reading only, and an
     AppContainer and a restricted token are refused.
 11. Whether `WdfRequestImpersonate` at `SecurityIdentification`, with
     `UmdfImpersonationLevel = Identification`, gives the caller's `TokenUser` and

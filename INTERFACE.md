@@ -62,7 +62,8 @@ monitors. A handle sees and changes only its own monitors.
   `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING` and
   `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, the path
   exactly as `CM_Get_Device_Interface_List` gives it. The driver refuses an open with
-  anything after that path (section 11). Identification lets the driver read who calls,
+  anything after that path with `STATUS_OBJECT_NAME_NOT_FOUND` (`ERROR_FILE_NOT_FOUND`,
+  2; section 11). Identification lets the driver read who calls,
   and nothing more.
 - The program MUST bind the handle to an I/O completion port
   (`CreateIoCompletionPort`) before its first `WAIT_EVENT`. Windows cancels a thread's
@@ -662,7 +663,8 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
 - **Who can open it.** The INF's SDDL, `D:P(A;;GA;;;SY)(A;;GRGW;;;IU)`, lets in SYSTEM
   and interactive users only, and the INF sets `DeviceCharacteristics` to `0x100`
   (`FILE_DEVICE_SECURE_OPEN`), so the same check applies to any name below the device.
-  The driver refuses an open with a name after the interface's path. Per caller:
+  The driver refuses an open with a name after the interface's path
+  (`STATUS_OBJECT_NAME_NOT_FOUND`); seen on a real PC (#9). Per caller:
 
   | Caller | Outcome |
   |---|---|

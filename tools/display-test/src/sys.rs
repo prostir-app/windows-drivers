@@ -244,6 +244,8 @@ unsafe extern "system" {
 
 pub const WAIT_TIMEOUT: u32 = 258;
 pub const ERROR_OPERATION_ABORTED: u32 = 995;
+/// `STATUS_OBJECT_NAME_NOT_FOUND` as a Win32 error.
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 // A child process at Low integrity.
 
