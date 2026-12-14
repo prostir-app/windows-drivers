@@ -42,7 +42,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: prostir-app/prostir/.github/workflows/claims.yml@f27c0c0cf73a3749c5a8d737c1320a9994f59334 # dev/0.2.0 after #754
+    uses: prostir-app/prostir/.github/workflows/claims.yml@31b12242f4a54fd30a2c0fb997f2d36bbfdaa425 # dev/0.2.0 after #759
     with:
       # False on a scheduled run, which therefore changes things.
       dry_run: ${{ inputs.dry_run == true }}
