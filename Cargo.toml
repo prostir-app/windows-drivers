@@ -37,9 +37,10 @@ prostir-display-edid = { path = "drivers/display/edid" }
 wdk-build = "0.6.0"
 wdk-sys = "0.5.2"
 bindgen = "0.73.2"
-# Microsoft's `windows`: the typed COM interfaces of Direct3D 11 and DXGI. 0.62, the
-# version `wdk-build` already brings, so the build has one copy; each crate turns on the
-# features it uses, and no default ones.
+# Microsoft's `windows`: the typed COM interfaces of Direct3D 11 and DXGI. Each crate
+# turns on the features it uses, and no default ones. `wdk-build` still brings 0.62 for
+# its build script; the second copy costs about nothing (measured 2026-12-16: the same
+# DLL size, a clean build within noise), so this one follows the newest release.
 windows = { version = "0.101.0", default-features = false }
 
 # A panic in a driver ends the driver host; there is nothing to unwind into.
