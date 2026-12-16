@@ -1,7 +1,7 @@
 //! The few Windows functions and structures the test uses, declared by hand from the
 //! Windows SDK's headers (`cfgmgr32.h`, `fileapi.h`, `ioapiset.h`, `wingdi.h`,
-//! `winuser.h`, `dxgi.h`, `d3d11.h`, `processthreadsapi.h`, `securitybaseapi.h`), so the
-//! test needs no dependency.
+//! `winuser.h`, `processthreadsapi.h`, `securitybaseapi.h`). Direct3D 11 and DXGI, which
+//! are COM, come from Microsoft's `windows` crate instead (`test/frames.rs`).
 
 #![allow(
     non_snake_case,
@@ -471,54 +471,6 @@ pub struct D3DKMT_OPENNTHANDLEFROMNAME {
 }
 
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-
-// DXGI and D3D11, called through their vtables (`d3d.rs`).
-
-#[link(name = "dxgi")]
-unsafe extern "system" {
-    pub fn CreateDXGIFactory2(flags: u32, iid: *const GUID, factory: *mut *mut c_void) -> i32;
-}
-
-#[link(name = "d3d11")]
-unsafe extern "system" {
-    pub fn D3D11CreateDevice(
-        adapter: *mut c_void,
-        driver_type: i32,
-        software: *mut c_void,
-        flags: u32,
-        feature_levels: *const i32,
-        count: u32,
-        sdk_version: u32,
-        device: *mut *mut c_void,
-        feature_level: *mut i32,
-        context: *mut *mut c_void,
-    ) -> i32;
-}
-
-/// `D3D11_TEXTURE2D_DESC`.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct D3D11_TEXTURE2D_DESC {
-    pub Width: u32,
-    pub Height: u32,
-    pub MipLevels: u32,
-    pub ArraySize: u32,
-    pub Format: u32,
-    pub SampleCount: u32,
-    pub SampleQuality: u32,
-    pub Usage: u32,
-    pub BindFlags: u32,
-    pub CPUAccessFlags: u32,
-    pub MiscFlags: u32,
-}
-
-/// `D3D11_MAPPED_SUBRESOURCE`.
-#[repr(C)]
-pub struct D3D11_MAPPED_SUBRESOURCE {
-    pub pData: *mut c_void,
-    pub RowPitch: u32,
-    pub DepthPitch: u32,
-}
 
 #[link(name = "cfgmgr32")]
 unsafe extern "system" {
