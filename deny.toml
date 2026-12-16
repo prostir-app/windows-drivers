@@ -1,0 +1,50 @@
+# cargo-deny: what the dependencies may be. `cargo deny check` runs in CI
+# (.github/workflows/deny.yml) and locally (`cargo install --locked cargo-deny`).
+# The same rules as Prostir's own deny.toml.
+
+[graph]
+# Every feature on every target: the driver builds only for Windows, and its
+# dependencies must be checked from Linux too.
+all-features = true
+
+[advisories]
+# Unmaintained crates anywhere in the graph, and a yanked version fails: say so here,
+# with a reason, to allow one.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # Unmaintained: no vulnerability, only nobody to fix one.
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, a build-time macro crate under wdk-build 0.6 (windows-drivers-rs); goes when wdk-build moves off it" },
+]
+
+[licenses]
+# What the dependencies are under today (`cargo deny list`); one that is not here is
+# a decision to take, not a thing to add to make the check pass. For "A OR B", one
+# allowed license is enough. Copyleft is left out on purpose; the project's own crates
+# are the only GPL here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+exceptions = [
+    { allow = ["GPL-3.0-or-later"], crate = "prostir-display" },
+    { allow = ["GPL-3.0-or-later"], crate = "prostir-display-core" },
+    { allow = ["GPL-3.0-or-later"], crate = "prostir-display-edid" },
+    { allow = ["GPL-3.0-or-later"], crate = "prostir-display-test" },
+    { allow = ["GPL-3.0-or-later"], crate = "prostir-driver-interface" },
+]
+
+[bans]
+multiple-versions = "warn"
+highlight = "all"
+
+[sources]
+# crates.io only: no other registry, no crate straight from a git repository.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
