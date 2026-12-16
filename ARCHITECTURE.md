@@ -242,9 +242,11 @@ There are no slot numbers or hand-written IIDs. The swap chain's surface is take
 with `IDXGIResource::from_raw`, as IddCx hands the driver one reference to it. One call
 does not go through the crate's method: `AcquireSync`, whose method answers
 `Result<()>` and so cannot tell `S_OK` from `WAIT_TIMEOUT` and `WAIT_ABANDONED`; it is
-called through the interface's named vtable entry to get its code. The crate is 0.62,
-the version `wdk-build` already brings, with only the features used and no default ones
-(#27).
+called through the interface's named vtable entry to get its code. The crate follows
+its newest release (0.101), with only the features used and no default ones (#27);
+`wdk-build` still brings 0.62 for its build script, which costs about nothing (the same
+DLL, a clean build within noise, measured on 2026-12-16), and the hardware tests pass on
+0.101 too (#31).
 
 **Cursor.** When the swap chain is assigned, the frame thread calls
 `IddCxMonitorSetupHardwareCursor` (shapes up to 256 by 256, alpha and masked colour
