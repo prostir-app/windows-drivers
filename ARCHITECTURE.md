@@ -54,7 +54,7 @@ the drivers share with the program.
 | `prostir-driver-interface` | `interface/` | The control interface: GUIDs, IOCTL codes, structures, constants, encoding and decoding by the append rule. `no_std`, no `unsafe`; the program compiles it too. | Know about IddCx, WDF, threads or the program. |
 | `prostir-display-edid` | `drivers/display/edid/` | The EDID of one monitor from its serial, name and mode. `no_std`, no `unsafe`. | Allocate, or know about IddCx. |
 | `prostir-display-core` | `drivers/display/core/` | The driver's rules without Windows: the monitor table, handle ownership, request validation, the session gate, the event space and its merging, the choice of texture and key, `ConnectorIndex`. Everything Windows does reaches it through a trait (`Idd`), which tests fake. | Call Windows, or be `unsafe`. |
-| `prostir-display` | `drivers/display/` | The `cdylib`: `DriverEntry`, the WDF device, the IddCx bindings (`build.rs`, `src/iddcx.rs`), the callbacks (`src/callbacks.rs`), the IOCTL dispatch (`src/ioctl.rs`), the frame threads and D3D11. It implements `Idd` over IddCx. | Hold rules that could live in `core`. |
+| `prostir-display` | `drivers/display/` | The `cdylib`: `DriverEntry`, the WDF device, the IddCx bindings (`build.rs`, `src/iddcx.rs`), the callbacks (`src/callbacks.rs`), the IOCTL dispatch (`src/ioctl.rs`), the frame threads and D3D11 (through the `windows` crate, section 5). It implements `Idd` over IddCx. | Hold rules that could live in `core`. |
 
 ### Who owns which state
 
@@ -233,6 +233,18 @@ The frame thread of a monitor:
 
 It never waits for the program: a swap chain that is not drained stalls the desktop. The
 program reads frames at its own pace, and only the newest counts.
+
+**COM.** D3D11 and DXGI are called through the typed interfaces of Microsoft's `windows`
+crate (`ID3D11Device`, `ID3D11DeviceContext`, `ID3D11Texture2D`, `IDXGIResource1`,
+`IDXGIKeyedMutex`, ...), in the driver and in `prostir-display-test` alike: a method by
+its name, `QueryInterface` as `cast`, and a reference released when its value drops.
+There are no slot numbers or hand-written IIDs. The swap chain's surface is taken over
+with `IDXGIResource::from_raw`, as IddCx hands the driver one reference to it. One call
+does not go through the crate's method: `AcquireSync`, whose method answers
+`Result<()>` and so cannot tell `S_OK` from `WAIT_TIMEOUT` and `WAIT_ABANDONED`; it is
+called through the interface's named vtable entry to get its code. The crate is 0.62,
+the version `wdk-build` already brings, with only the features used and no default ones
+(#27).
 
 **Cursor.** When the swap chain is assigned, the frame thread calls
 `IddCxMonitorSetupHardwareCursor` (shapes up to 256 by 256, alpha and masked colour
