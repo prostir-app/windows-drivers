@@ -10,9 +10,10 @@
 //! with a named NT handle and a keyed mutex, and posted as a `Frame` event. The thread
 //! never waits for the program: with no texture to take, the frame is dropped.
 //!
-//! D3D11 and DXGI are COM: the few methods used are called through their vtables, at
-//! the places the Windows SDK's headers give them (`dxgi.h`, `dxgi1_2.h`, `dxgi1_4.h`,
-//! `d3d11.h`).
+//! D3D11 and DXGI are COM, called through the typed interfaces of Microsoft's `windows`
+//! crate (`ID3D11Device`, `IDXGIKeyedMutex`, ...): a method by its name, a reference
+//! released when its value is dropped. `AcquireSync` alone is called through its named
+//! vtable entry, for its code (see [`acquire_sync`]).
 
 use core::ffi::c_void;
 use std::thread::JoinHandle;
@@ -31,10 +32,29 @@ use wdk_sys::windows::{
     WaitForMultipleObjects, WaitForSingleObject,
 };
 use wdk_sys::{
-    ACL, ACL_REVISION, GUID, HANDLE, LUID, NT_SUCCESS, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SECURITY_DESCRIPTOR_REVISION, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
-    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, WDFDEVICE, call_unsafe_wdf_function_binding,
+    ACL, ACL_REVISION, HANDLE, LUID, NT_SUCCESS, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_REVISION,
+    SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, WDFDEVICE,
+    call_unsafe_wdf_function_binding,
 };
+use windows::Win32::Foundation::{HMODULE, LUID as AdapterLuid};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SHARED_RESOURCE_READ,
+    DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter, IDXGIDevice, IDXGIFactory4, IDXGIKeyedMutex,
+    IDXGIResource, IDXGIResource1,
+};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::core::{BOOL, HRESULT, Interface, PCWSTR};
 
 use crate::device::{self, ProstirDriver};
 use crate::iddcx::{
@@ -50,28 +70,26 @@ const E_PENDING: i32 = 0x8000_000A_u32 as i32;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x102;
 /// `AcquireSync`'s success codes besides `S_OK` (INTERFACE.md, section 7, "Keys").
-const HR_WAIT_TIMEOUT: i32 = 0x102;
-const HR_WAIT_ABANDONED: i32 = 0x80;
+const HR_WAIT_TIMEOUT: HRESULT = HRESULT(0x102);
+const HR_WAIT_ABANDONED: HRESULT = HRESULT(0x80);
 /// The longest the thread waits before it looks at its stop event again.
 const WAIT_MS: u32 = 100;
-/// `D3D11_SDK_VERSION`.
-const D3D11_SDK_VERSION: u32 = 7;
-/// `D3D11_CREATE_DEVICE_BGRA_SUPPORT`.
-const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
-/// `D3D_DRIVER_TYPE_UNKNOWN`: the device is made on the adapter given.
-const D3D_DRIVER_TYPE_UNKNOWN: i32 = 0;
-/// `DXGI_FORMAT_B8G8R8A8_UNORM`: the textures' format in interface 1.0.
-const FORMAT: u32 = 87;
-/// `DXGI_FORMAT_B8G8R8A8_TYPELESS` and `_UNORM_SRGB`: a swap chain in these copies
-/// into [`FORMAT`] as it is.
-const FORMATS_COPIED: [u32; 3] = [FORMAT, 90, 91];
-/// `D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET`.
-const BIND: u32 = 0x8 | 0x20;
-/// `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`.
-const MISC: u32 = 0x100 | 0x800;
+/// The textures' format in interface 1.0.
+const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+/// A swap chain in these formats copies into [`FORMAT`] as it is.
+const FORMATS_COPIED: [DXGI_FORMAT; 3] = [
+    FORMAT,
+    DXGI_FORMAT_B8G8R8A8_TYPELESS,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+];
+/// What the textures are bound as.
+const BIND: u32 = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0).cast_unsigned();
+/// Shared with an NT handle and a keyed mutex.
+const MISC: u32 = (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+    .cast_unsigned();
 /// `DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE`: what a texture's handle
 /// is made with, and all its security descriptor grants the user.
-const SHARED_ACCESS: u32 = 0x8000_0000 | 1;
+const SHARED_ACCESS: u32 = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
 /// The Medium mandatory label, `S-1-16-8192` (`SECURITY_MANDATORY_MEDIUM_RID`): revision
 /// 1, one sub-authority, authority 16.
 const MEDIUM_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
@@ -80,134 +98,6 @@ const SYSTEM_RNG: u32 = 2;
 /// Bytes of a cursor shape of [`CURSOR_MAX_SIDE`] by [`CURSOR_MAX_SIDE`], 32 bits a
 /// pixel.
 const SHAPE_BYTES: usize = (CURSOR_MAX_SIDE * CURSOR_MAX_SIDE * 4) as usize;
-
-const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
-    GUID {
-        Data1: d1,
-        Data2: d2,
-        Data3: d3,
-        Data4: d4,
-    }
-}
-
-/// `IID_IDXGIFactory4`.
-const IID_IDXGI_FACTORY4: GUID = guid(
-    0x1BC6_EA02,
-    0xEF36,
-    0x464F,
-    [0xBF, 0x0C, 0x21, 0xCA, 0x39, 0xE5, 0x16, 0x8A],
-);
-/// `IID_IDXGIAdapter`.
-const IID_IDXGI_ADAPTER: GUID = guid(
-    0x2411_E7E1,
-    0x12AC,
-    0x4CCF,
-    [0xBD, 0x14, 0x97, 0x98, 0xE8, 0x53, 0x4D, 0xC0],
-);
-/// `IID_IDXGIDevice`.
-const IID_IDXGI_DEVICE: GUID = guid(
-    0x54EC_77FA,
-    0x1377,
-    0x44E6,
-    [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C],
-);
-/// `IID_IDXGIResource1`.
-const IID_IDXGI_RESOURCE1: GUID = guid(
-    0x3096_1379,
-    0x4609,
-    0x4A41,
-    [0x99, 0x8E, 0x54, 0xFE, 0x56, 0x7E, 0xE0, 0xC1],
-);
-/// `IID_IDXGIKeyedMutex`.
-const IID_IDXGI_KEYED_MUTEX: GUID = guid(
-    0x9D8E_1289,
-    0xD7B3,
-    0x465F,
-    [0x81, 0x26, 0x25, 0x0E, 0x34, 0x9A, 0xF8, 0x5D],
-);
-/// `IID_ID3D11Texture2D`.
-const IID_ID3D11_TEXTURE2D: GUID = guid(
-    0x6F15_AAF2,
-    0xD208,
-    0x4E89,
-    [0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C],
-);
-
-/// `IUnknown::QueryInterface`, slot 0.
-type QueryInterface = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
-/// `IUnknown::Release`, slot 2.
-type Release = unsafe extern "system" fn(*mut c_void) -> u32;
-/// `IDXGIFactory4::EnumAdapterByLuid`.
-type EnumAdapterByLuid =
-    unsafe extern "system" fn(*mut c_void, LUID, *const GUID, *mut *mut c_void) -> i32;
-const ENUM_ADAPTER_BY_LUID: usize = 26;
-/// `ID3D11Device::CreateTexture2D`.
-type CreateTexture2D = unsafe extern "system" fn(
-    *mut c_void,
-    *const TextureDesc,
-    *const c_void,
-    *mut *mut c_void,
-) -> i32;
-const CREATE_TEXTURE2D: usize = 5;
-/// `ID3D11DeviceContext::CopyResource`.
-type CopyResource = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
-const COPY_RESOURCE: usize = 47;
-/// `ID3D11Texture2D::GetDesc`.
-type GetDesc = unsafe extern "system" fn(*mut c_void, *mut TextureDesc);
-const GET_DESC: usize = 10;
-/// `IDXGIResource1::CreateSharedHandle`.
-type CreateSharedHandle = unsafe extern "system" fn(
-    *mut c_void,
-    *const SECURITY_ATTRIBUTES,
-    u32,
-    *const u16,
-    *mut HANDLE,
-) -> i32;
-const CREATE_SHARED_HANDLE: usize = 13;
-/// `IDXGIKeyedMutex::AcquireSync`.
-type AcquireSync = unsafe extern "system" fn(*mut c_void, u64, u32) -> i32;
-const ACQUIRE_SYNC: usize = 8;
-/// `IDXGIKeyedMutex::ReleaseSync`.
-type ReleaseSync = unsafe extern "system" fn(*mut c_void, u64) -> i32;
-const RELEASE_SYNC: usize = 9;
-
-/// `D3D11_TEXTURE2D_DESC`.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-struct TextureDesc {
-    width: u32,
-    height: u32,
-    mip_levels: u32,
-    array_size: u32,
-    format: u32,
-    sample_count: u32,
-    sample_quality: u32,
-    usage: u32,
-    bind_flags: u32,
-    cpu_access_flags: u32,
-    misc_flags: u32,
-}
-
-#[link(name = "dxgi")]
-unsafe extern "system" {
-    fn CreateDXGIFactory2(flags: u32, iid: *const GUID, factory: *mut *mut c_void) -> i32;
-}
-
-#[link(name = "d3d11")]
-unsafe extern "system" {
-    fn D3D11CreateDevice(
-        adapter: *mut c_void,
-        driver_type: i32,
-        software: *mut c_void,
-        flags: u32,
-        feature_levels: *const i32,
-        count: u32,
-        sdk_version: u32,
-        device: *mut *mut c_void,
-        feature_level: *mut i32,
-        context: *mut *mut c_void,
-    ) -> i32;
-}
 
 #[link(name = "avrt")]
 unsafe extern "system" {
@@ -220,101 +110,54 @@ unsafe extern "system" {
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, size: u32, flags: u32) -> i32;
 }
 
-/// The method in slot `index` of a COM object's vtable, as a function of type `F`.
-///
-/// # Safety
-///
-/// `object` is a live COM object whose vtable has more than `index` slots, and slot
-/// `index` has type `F`, a function pointer type.
-unsafe fn method<F: Copy>(object: *mut c_void, index: usize) -> F {
-    // SAFETY: a COM object starts with its vtable's address (the caller vouches for
-    // the object).
-    let vtable = unsafe { object.cast::<*const *const c_void>().read() };
-    // SAFETY: the vtable has more than `index` slots (the caller vouches).
-    let slot = unsafe { vtable.add(index).read() };
-    // SAFETY: the slot holds a function of type `F` (the caller vouches), the size of
-    // a pointer.
-    unsafe { core::mem::transmute_copy::<*const c_void, F>(&slot) }
-}
-
-/// One reference to a COM object, released when dropped.
-struct Com(*mut c_void);
-
-impl Com {
-    /// Takes over a reference; `None` for null.
-    fn new(object: *mut c_void) -> Option<Self> {
-        (!object.is_null()).then_some(Self(object))
-    }
-
-    /// The object's interface `iid`, if it has it.
-    fn query(&self, iid: &GUID) -> Option<Self> {
-        // SAFETY: slot 0 of every COM object is `QueryInterface`.
-        let query: QueryInterface = unsafe { method(self.0, 0) };
-        let mut out = core::ptr::null_mut();
-        // SAFETY: the object is live; `iid` and `out` live through the call.
-        let hr = unsafe { query(self.0, iid, &raw mut out) };
-        if hr < 0 { None } else { Self::new(out) }
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        // SAFETY: slot 2 of every COM object is `Release`.
-        let release: Release = unsafe { method(self.0, 2) };
-        // SAFETY: this reference is ours and given back once, here.
-        unsafe { release(self.0) };
-    }
+/// `IDXGIKeyedMutex::AcquireSync`, with the code it returns. The crate's method gives
+/// `Result<()>`, in which the success codes `WAIT_TIMEOUT` and `WAIT_ABANDONED` look
+/// like `S_OK`; the key rules need the three apart.
+fn acquire_sync(mutex: &IDXGIKeyedMutex, key: u64, timeout: u32) -> HRESULT {
+    let acquire = mutex.vtable().AcquireSync;
+    // SAFETY: the `AcquireSync` entry of the object's own vtable, typed by the crate from
+    // Windows' metadata, called on that live object, as the crate's method calls it.
+    unsafe { acquire(mutex.as_raw(), key, timeout) }
 }
 
 /// A D3D11 device and its immediate context, on one GPU.
 struct Direct3D {
-    device: Com,
-    context: Com,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
 }
 
 impl Direct3D {
     /// A device on the adapter with this LUID.
     fn new(luid: LUID) -> Option<Self> {
-        let mut factory = core::ptr::null_mut();
-        // SAFETY: an IID and an out pointer that live through the call.
-        let hr = unsafe { CreateDXGIFactory2(0, &IID_IDXGI_FACTORY4, &raw mut factory) };
-        if hr < 0 {
-            return None;
-        }
-        let factory = Com::new(factory)?;
-        // SAFETY: the factory is an `IDXGIFactory4`, which has `EnumAdapterByLuid` in
-        // that slot.
-        let enumerate: EnumAdapterByLuid = unsafe { method(factory.0, ENUM_ADAPTER_BY_LUID) };
-        let mut adapter = core::ptr::null_mut();
-        // SAFETY: the factory is live; the IID and out pointer live through the call.
-        let hr = unsafe { enumerate(factory.0, luid, &IID_IDXGI_ADAPTER, &raw mut adapter) };
-        if hr < 0 {
-            return None;
-        }
-        let adapter = Com::new(adapter)?;
-        let (mut device, mut context) = (core::ptr::null_mut(), core::ptr::null_mut());
+        // SAFETY: no pointers; the factory comes back as a reference of its own.
+        let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) };
+        let factory = factory.ok()?;
+        let luid = AdapterLuid {
+            LowPart: luid.LowPart,
+            HighPart: luid.HighPart,
+        };
+        // SAFETY: a live factory; the adapter comes back as a reference of its own.
+        let adapter = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(luid) }.ok()?;
+        let (mut device, mut context) = (None, None);
         // SAFETY: a live adapter, no software module or feature level list, and out
-        // pointers that live through the call.
-        let hr = unsafe {
+        // places that live through the call.
+        let made = unsafe {
             D3D11CreateDevice(
-                adapter.0,
+                &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
-                core::ptr::null_mut(),
+                HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                core::ptr::null(),
-                0,
+                None,
                 D3D11_SDK_VERSION,
-                &raw mut device,
-                core::ptr::null_mut(),
-                &raw mut context,
+                Some(&raw mut device),
+                None,
+                Some(&raw mut context),
             )
         };
-        if hr < 0 {
-            return None;
-        }
+        made.ok()?;
         Some(Self {
-            device: Com::new(device)?,
-            context: Com::new(context)?,
+            device: device?,
+            context: context?,
         })
     }
 }
@@ -455,11 +298,11 @@ fn drain(
     let Some(d3d) = Direct3D::new(luid) else {
         return;
     };
-    let Some(dxgi) = d3d.device.query(&IID_IDXGI_DEVICE) else {
+    let Ok(dxgi) = d3d.device.cast::<IDXGIDevice>() else {
         return;
     };
     let args = IDARG_IN_SWAPCHAINSETDEVICE {
-        pDevice: dxgi.0.cast(),
+        pDevice: dxgi.as_raw().cast(),
     };
     // SAFETY: the swap chain is this thread's; `args` lives through the call.
     let hr = unsafe { call_iddcx!(IddCxSwapChainSetDevice, swap_chain, &args) };
@@ -513,7 +356,12 @@ fn drain(
             break;
         }
         // The driver holds a reference to the surface until it is given back, below.
-        let surface = Com::new(buffer.MetaData.pSurface.cast());
+        let surface = buffer.MetaData.pSurface.cast::<c_void>();
+        let surface = (!surface.is_null()).then(|| {
+            // SAFETY: IddCx hands over one reference to the frame's `IDXGIResource`,
+            // which is the driver's to release, as Microsoft's sample does.
+            unsafe { IDXGIResource::from_raw(surface) }
+        });
         let copied = match &surface {
             Some(surface) => copier.copy(driver, owner.id, &d3d, surface),
             None => Copied::Dropped,
@@ -553,8 +401,8 @@ fn drain(
 
 /// One shared texture of the ring.
 struct Texture {
-    texture: Com,
-    mutex: Com,
+    texture: ID3D11Texture2D,
+    mutex: IDXGIKeyedMutex,
     /// The named NT handle: the name lives as long as a handle to it is open.
     handle: HANDLE,
 }
@@ -586,34 +434,38 @@ struct Copier {
 }
 
 impl Copier {
-    fn copy(&mut self, driver: &ProstirDriver, id: u32, d3d: &Direct3D, surface: &Com) -> Copied {
+    fn copy(
+        &mut self,
+        driver: &ProstirDriver,
+        id: u32,
+        d3d: &Direct3D,
+        surface: &IDXGIResource,
+    ) -> Copied {
         if self.failed {
             return Copied::Dropped;
         }
-        let Some(source) = surface.query(&IID_ID3D11_TEXTURE2D) else {
+        let Ok(source) = surface.cast::<ID3D11Texture2D>() else {
             return Copied::Dropped;
         };
-        let mut desc = TextureDesc::default();
-        // SAFETY: an `ID3D11Texture2D` has `GetDesc` in that slot.
-        let get: GetDesc = unsafe { method(source.0, GET_DESC) };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: the texture is live; `desc` lives through the call.
-        unsafe { get(source.0, &raw mut desc) };
-        if !FORMATS_COPIED.contains(&desc.format) {
+        unsafe { source.GetDesc(&raw mut desc) };
+        if !FORMATS_COPIED.contains(&desc.Format) {
             return Copied::Dropped;
         }
         let stale = self
             .set
             .as_ref()
-            .is_none_or(|s| (s.width, s.height) != (desc.width, desc.height));
+            .is_none_or(|s| (s.width, s.height) != (desc.Width, desc.Height));
         if stale {
             self.set = None;
-            match make_set(driver, id, d3d, desc.width, desc.height) {
+            match make_set(driver, id, d3d, desc.Width, desc.Height) {
                 Made::Set(set, names) => {
                     driver.post_textures(
                         id,
                         Textures {
                             generation: set.generation,
-                            format: FORMAT,
+                            format: FORMAT.0.cast_unsigned(),
                             adapter_luid: self.luid,
                             names,
                         },
@@ -660,8 +512,8 @@ impl Copier {
 /// One frame's copy into a set's textures, for `core`'s `write_frame`.
 struct Writing<'a> {
     textures: &'a [Texture],
-    context: &'a Com,
-    source: &'a Com,
+    context: &'a ID3D11DeviceContext,
+    source: &'a ID3D11Texture2D,
 }
 
 impl Slots for Writing<'_> {
@@ -669,16 +521,13 @@ impl Slots for Writing<'_> {
         let Some(texture) = self.textures.get(slot) else {
             return Acquired::Busy;
         };
-        // SAFETY: an `IDXGIKeyedMutex` has `AcquireSync` in that slot.
-        let acquire: AcquireSync = unsafe { method(texture.mutex.0, ACQUIRE_SYNC) };
-        // SAFETY: the keyed mutex is live; a timeout of 0 never blocks.
-        let hr = unsafe { acquire(texture.mutex.0, key, 0) };
-        match hr {
-            0 => Acquired::Taken,
+        // A timeout of 0 never blocks.
+        match acquire_sync(&texture.mutex, key, 0) {
+            HRESULT(0) => Acquired::Taken,
             // Checked by hand: `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes.
             HR_WAIT_TIMEOUT => Acquired::Busy,
             HR_WAIT_ABANDONED => Acquired::Lost,
-            hr if hr < 0 => Acquired::Lost,
+            hr if hr.is_err() => Acquired::Lost,
             _ => Acquired::Busy,
         }
     }
@@ -687,21 +536,17 @@ impl Slots for Writing<'_> {
         let Some(texture) = self.textures.get(slot) else {
             return;
         };
-        // SAFETY: an `ID3D11DeviceContext` has `CopyResource` in that slot.
-        let copy: CopyResource = unsafe { method(self.context.0, COPY_RESOURCE) };
         // SAFETY: the immediate context of the device both textures are on (the swap
         // chain renders on it), used by this thread alone; the texture is acquired.
-        unsafe { copy(self.context.0, texture.texture.0, self.source.0) };
+        unsafe { self.context.CopyResource(&texture.texture, self.source) };
     }
 
     fn release(&mut self, slot: usize, key: u64) -> bool {
         let Some(texture) = self.textures.get(slot) else {
             return false;
         };
-        // SAFETY: an `IDXGIKeyedMutex` has `ReleaseSync` in that slot.
-        let release: ReleaseSync = unsafe { method(texture.mutex.0, RELEASE_SYNC) };
         // SAFETY: the keyed mutex is live, and this thread acquired it.
-        unsafe { release(texture.mutex.0, key) >= 0 }
+        unsafe { texture.mutex.ReleaseSync(key) }.is_ok()
     }
 }
 
@@ -739,51 +584,48 @@ fn make_textures(
     height: u32,
 ) -> Option<(Set, [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING])> {
     let security = Security::for_user(user)?;
-    let desc = TextureDesc {
-        width,
-        height,
-        mip_levels: 1,
-        array_size: 1,
-        format: FORMAT,
-        sample_count: 1,
-        sample_quality: 0,
-        usage: 0,
-        bind_flags: BIND,
-        cpu_access_flags: 0,
-        misc_flags: MISC,
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: BIND,
+        CPUAccessFlags: 0,
+        MiscFlags: MISC,
     };
     let mut names = [[0u16; TEXTURE_NAME_MAX]; TEXTURE_RING];
     let mut textures = Vec::with_capacity(TEXTURE_RING);
     for name in &mut names {
         *name = random_name()?;
-        let mut texture = core::ptr::null_mut();
-        // SAFETY: an `ID3D11Device` has `CreateTexture2D` in that slot.
-        let create: CreateTexture2D = unsafe { method(d3d.device.0, CREATE_TEXTURE2D) };
-        // SAFETY: the device is live; `desc` and the out pointer live through the call;
-        // no initial data.
-        let hr = unsafe { create(d3d.device.0, &desc, core::ptr::null(), &raw mut texture) };
-        if hr < 0 {
-            return None;
-        }
-        let texture = Com::new(texture)?;
-        let resource = texture.query(&IID_IDXGI_RESOURCE1)?;
-        let mutex = texture.query(&IID_IDXGI_KEYED_MUTEX)?;
-        let mut handle: HANDLE = core::ptr::null_mut();
+        let mut texture = None;
+        // SAFETY: the device is live; `desc` and the out place live through the call; no
+        // initial data.
+        let made = unsafe {
+            d3d.device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut texture))
+        };
+        made.ok()?;
+        let texture = texture?;
+        let resource = texture.cast::<IDXGIResource1>().ok()?;
+        let mutex = texture.cast::<IDXGIKeyedMutex>().ok()?;
         let attributes = security.attributes();
-        // SAFETY: an `IDXGIResource1` has `CreateSharedHandle` in that slot.
-        let share: CreateSharedHandle = unsafe { method(resource.0, CREATE_SHARED_HANDLE) };
         // SAFETY: the resource is live; the attributes (and the descriptor they point
-        // to), the zero-terminated name and the out handle live through the call.
-        let hr = unsafe {
-            share(
-                resource.0,
-                &raw const attributes,
+        // to) and the zero-terminated name live through the call.
+        let handle = unsafe {
+            resource.CreateSharedHandle(
+                Some(&raw const attributes),
                 SHARED_ACCESS,
-                name.as_ptr(),
-                &raw mut handle,
+                PCWSTR(name.as_ptr()),
             )
         };
-        if hr < 0 || handle.is_null() {
+        let handle = handle.ok()?.0;
+        if handle.is_null() {
             return None;
         }
         textures.push(Texture {
@@ -919,7 +761,7 @@ impl Security {
         SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: (&raw const *self.descriptor).cast_mut().cast(),
-            bInheritHandle: 0,
+            bInheritHandle: BOOL(0),
         }
     }
 }
