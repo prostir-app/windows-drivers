@@ -409,6 +409,7 @@ dependencies = [
  "prostir-driver-interface",
  "wdk-build",
  "wdk-sys",
+ "windows",
 ]
 
 [[package]]
@@ -428,6 +429,7 @@ name = "prostir-display-test"
 version = "0.1.0"
 dependencies = [
  "prostir-driver-interface",
+ "windows",
 ]
 
 [[package]]
