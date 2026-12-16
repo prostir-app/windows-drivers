@@ -43,6 +43,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
+After a change to the dependencies (`Cargo.toml`, `Cargo.lock`), on any OS:
+
+```sh
+cargo deny --all-features check   # deny.toml: advisories, licenses, sources
+```
+
+A new license or a new ignored advisory in `deny.toml` is a decision with its reason,
+not a way to make the check pass.
+
 While working, run the checks of the crates you changed. Before you say you are done,
 run all that apply, once. Say which you could not run (no Windows, no WDK). Say "CI is
 green" only after every job has passed.

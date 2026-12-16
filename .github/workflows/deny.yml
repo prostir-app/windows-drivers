@@ -1,0 +1,48 @@
+name: Dependencies
+
+# cargo-deny (deny.toml): known vulnerabilities and unmaintained or yanked crates,
+# licenses that are not allowed (copyleft in particular), crates from anywhere but
+# crates.io. Checked when the dependencies change, and once a week: a new advisory
+# comes out without a commit of ours.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/deny.yml"
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/deny.yml"
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Duplicate versions are only warnings: the graph that shows who needs each is
+      # left out.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          arguments: --locked --all-features
+          command-arguments: --hide-inclusion-graph
