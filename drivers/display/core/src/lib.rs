@@ -224,6 +224,11 @@ pub trait Slots {
     /// Copies the frame into texture `slot`, which this thread has acquired.
     fn copy(&mut self, slot: usize);
 
+    /// Overwrites texture `slot`, which this thread has acquired and copied a frame
+    /// into, so that nothing of the frame can be read from it. Returns in bounded time,
+    /// also when the GPU is slow or lost.
+    fn wipe(&mut self, slot: usize);
+
     /// Releases texture `slot` with `key` (`ReleaseSync`); `false` if that failed.
     fn release(&mut self, slot: usize, key: u64) -> bool;
 }
@@ -256,6 +261,71 @@ pub enum Written {
     /// The session gate is closed: the caller drops the set, which may still hold an
     /// acquired texture, and writes no more frames into it.
     GateClosed,
+}
+
+/// The set of textures the frame thread of one swap chain writes into: when a new one is
+/// made, and when it is dropped. `S` is the set, the textures themselves in the driver.
+#[derive(Debug)]
+pub struct Current<S> {
+    /// The set and the size of its textures.
+    set: Option<((u32, u32), S)>,
+    /// The textures could not be made for this swap chain: its frames are only drained.
+    failed: bool,
+}
+
+impl<S> Default for Current<S> {
+    fn default() -> Self {
+        Self {
+            set: None,
+            failed: false,
+        }
+    }
+}
+
+impl<S> Current<S> {
+    /// The set, if there is one now.
+    pub fn set(&self) -> Option<&S> {
+        self.set.as_ref().map(|(_, set)| set)
+    }
+
+    /// Writes a frame of monitor `id`, `size` large, with `write`
+    /// ([`Driver::write_frame`]). With no set, or one of another size, it is made first
+    /// with `make`, from its generation and the only user it is for; the old one is
+    /// dropped before.
+    ///
+    /// A set that cannot be made is not tried again for this swap chain. A closed
+    /// session gate is no failure: the set is dropped, and a later frame makes a new one
+    /// if the gate opens again.
+    pub fn frame<I: Idd>(
+        &mut self,
+        driver: &Driver<I>,
+        id: u32,
+        size: (u32, u32),
+        make: impl FnOnce(u32, &Sid) -> Option<S>,
+        write: impl FnOnce(&mut S) -> Written,
+    ) -> Written {
+        if self.failed {
+            return Written::Dropped;
+        }
+        if self.set.as_ref().is_some_and(|(s, _)| *s != size) {
+            self.set = None;
+        }
+        if self.set.is_none() {
+            let Begin::Make { generation, user } = driver.textures_begin(id) else {
+                return Written::Dropped;
+            };
+            self.set = make(generation, &user).map(|set| (size, set));
+            self.failed = self.set.is_none();
+        }
+        let Some((_, set)) = self.set.as_mut() else {
+            return Written::Dropped;
+        };
+        let written = write(set);
+        if written == Written::GateClosed {
+            self.set = None;
+        }
+        written
+    }
 }
 
 /// The queue of a handle's waiting `WAIT_EVENT` calls: WDF's manual queue in the
@@ -1307,8 +1377,9 @@ impl<I: Idd> Driver<I> {
     /// key rules ([`Ring::tries`]), copies the frame into it and releases it with the
     /// next frame number, which `number` holds. The session gate is checked before a
     /// texture is taken and again before it is released, so that a frame copied while
-    /// the console changed is never given a key a program could acquire it with: the
-    /// texture stays acquired, and the caller drops the set.
+    /// the console changed is never given a key a program could acquire it with. A keyed
+    /// mutex does not stop every reader (ARCHITECTURE.md, section 5), so the frame is
+    /// also overwritten; the texture stays acquired, and the caller drops the set.
     pub fn write_frame(
         &self,
         id: u32,
@@ -1336,6 +1407,7 @@ impl<I: Idd> Driver<I> {
         };
         slots.copy(slot);
         if !self.may_copy(id) {
+            slots.wipe(slot);
             return Written::GateClosed;
         }
         let next = number.saturating_add(1);

@@ -86,7 +86,8 @@ killed process, handles opened for reading and the limit per user, the limit of 
 close), frames and the cursor, and removes every monitor it made. It extends the desktop
 (as Win+P's Extend does) to place a monitor that was made again. For frames it puts a
 window of one colour over a monitor, reads the colour back from the shared textures,
-holds one texture while the colour changes, and moves the mouse cursor over the
+holds one texture while the colour changes, checks that a frame overwritten as the
+session gate closes cannot be read past the keyed mutex, and moves the mouse cursor over the
 monitor (where Windows shows a cursor; on a CI runner it shows none).
 
 ### Removing the driver from a test machine

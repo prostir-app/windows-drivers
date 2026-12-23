@@ -19,7 +19,7 @@ use core::ffi::c_void;
 use std::thread::JoinHandle;
 
 use prostir_display_core::{
-    Acquired, Begin, Frame, NewShape, Ring, SID_MAX, Sid, Slots, Textures, Written,
+    Acquired, Current, Frame, NewShape, Ring, SID_MAX, Sid, Slots, Textures, Written,
 };
 use prostir_driver_interface::Luid;
 use prostir_driver_interface::display::{
@@ -64,6 +64,7 @@ use crate::iddcx::{
     IDDCX_CURSOR_SHAPE_TYPE, IDDCX_MONITOR, IDDCX_SWAPCHAIN, IDDCX_XOR_CURSOR_SUPPORT, MISSING,
     call_iddcx, structure_size,
 };
+use crate::wipe::wipe;
 
 /// `E_PENDING`: no new frame yet.
 const E_PENDING: i32 = 0x8000_000A_u32 as i32;
@@ -319,8 +320,7 @@ fn drain(
             low: luid.LowPart,
             high: luid.HighPart,
         },
-        set: None,
-        failed: false,
+        current: Current::default(),
     };
     let mut events = vec![next, stop];
     if let Some(c) = &cursor {
@@ -417,8 +417,6 @@ impl Drop for Texture {
 /// A monitor's ring of textures, one generation.
 struct Set {
     generation: u32,
-    width: u32,
-    height: u32,
     textures: Vec<Texture>,
     ring: Ring,
     /// The last frame number given.
@@ -428,9 +426,7 @@ struct Set {
 /// Copies frames into the monitor's textures.
 struct Copier {
     luid: Luid,
-    set: Option<Set>,
-    /// Textures could not be made for this swap chain: frames are only drained.
-    failed: bool,
+    current: Current<Set>,
 }
 
 impl Copier {
@@ -441,9 +437,6 @@ impl Copier {
         d3d: &Direct3D,
         surface: &IDXGIResource,
     ) -> Copied {
-        if self.failed {
-            return Copied::Dropped;
-        }
         let Ok(source) = surface.cast::<ID3D11Texture2D>() else {
             return Copied::Dropped;
         };
@@ -453,58 +446,43 @@ impl Copier {
         if !FORMATS_COPIED.contains(&desc.Format) {
             return Copied::Dropped;
         }
-        let stale = self
-            .set
-            .as_ref()
-            .is_none_or(|s| (s.width, s.height) != (desc.Width, desc.Height));
-        if stale {
-            self.set = None;
-            match make_set(driver, id, d3d, desc.Width, desc.Height) {
-                Made::Set(set, names) => {
-                    driver.post_textures(
-                        id,
-                        Textures {
-                            generation: set.generation,
-                            format: FORMAT.0.cast_unsigned(),
-                            adapter_luid: self.luid,
-                            names,
-                        },
-                    );
-                    self.set = Some(set);
-                }
-                // The gate is closed or the monitor is going: no set now, and a later
-                // frame tries again if the gate opens.
-                Made::Not => return Copied::Dropped,
-                Made::Failed => {
-                    self.failed = true;
-                    return Copied::Dropped;
-                }
+        let luid = self.luid;
+        let size = (desc.Width, desc.Height);
+        let make = |generation, user: &Sid| {
+            let (set, names) = make_textures(d3d, generation, user, size)?;
+            driver.post_textures(
+                id,
+                Textures {
+                    generation,
+                    format: FORMAT.0.cast_unsigned(),
+                    adapter_luid: luid,
+                    names,
+                },
+            );
+            Some(set)
+        };
+        let write = |set: &mut Set| {
+            let mut slots = Writing {
+                textures: &set.textures,
+                d3d,
+                source: &source,
+            };
+            driver.write_frame(id, &mut set.ring, &mut set.number, &mut slots)
+        };
+        match self.current.frame(driver, id, size, make, write) {
+            Written::Into { slot, number } => {
+                self.current
+                    .set()
+                    .map_or(Copied::Dropped, |set| Copied::Into {
+                        generation: set.generation,
+                        slot,
+                        number,
+                    })
             }
-        }
-        let Some(set) = self.set.as_mut() else {
-            return Copied::Dropped;
-        };
-        let mut slots = Writing {
-            textures: &set.textures,
-            context: &d3d.context,
-            source: &source,
-        };
-        match driver.write_frame(id, &mut set.ring, &mut set.number, &mut slots) {
-            Written::Into { slot, number } => Copied::Into {
-                generation: set.generation,
-                slot,
-                number,
-            },
-            Written::Dropped => Copied::Dropped,
+            // With the session gate closed (INTERFACE.md, section 11) `Current` has
+            // dropped the set; a texture it had copied into was overwritten first.
+            Written::Dropped | Written::GateClosed => Copied::Dropped,
             Written::Lost => Copied::Lost,
-            // The session gate (INTERFACE.md, section 11): a program of a session that
-            // left the console may still have the textures open. They are closed here,
-            // a texture still acquired among them, which that program sees as
-            // abandoned; a new set is made if the gate opens again.
-            Written::GateClosed => {
-                self.set = None;
-                Copied::Dropped
-            }
         }
     }
 }
@@ -512,7 +490,7 @@ impl Copier {
 /// One frame's copy into a set's textures, for `core`'s `write_frame`.
 struct Writing<'a> {
     textures: &'a [Texture],
-    context: &'a ID3D11DeviceContext,
+    d3d: &'a Direct3D,
     source: &'a ID3D11Texture2D,
 }
 
@@ -538,7 +516,15 @@ impl Slots for Writing<'_> {
         };
         // SAFETY: the immediate context of the device both textures are on (the swap
         // chain renders on it), used by this thread alone; the texture is acquired.
-        unsafe { self.context.CopyResource(&texture.texture, self.source) };
+        unsafe {
+            self.d3d.context.CopyResource(&texture.texture, self.source);
+        }
+    }
+
+    fn wipe(&mut self, slot: usize) {
+        if let Some(texture) = self.textures.get(slot) {
+            wipe(&self.d3d.device, &self.d3d.context, &texture.texture);
+        }
     }
 
     fn release(&mut self, slot: usize, key: u64) -> bool {
@@ -550,38 +536,12 @@ impl Slots for Writing<'_> {
     }
 }
 
-/// What [`make_set`] made.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "made once per set and taken apart at once, on the stack"
-)]
-enum Made {
-    Set(Set, [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING]),
-    /// Nothing now: the session gate is closed, or the monitor is going.
-    Not,
-    /// The textures could not be made.
-    Failed,
-}
-
-/// Makes a new ring of textures for monitor `id`, and their names.
-fn make_set(driver: &ProstirDriver, id: u32, d3d: &Direct3D, width: u32, height: u32) -> Made {
-    let (generation, user) = match driver.textures_begin(id) {
-        Begin::Make { generation, user } => (generation, user),
-        Begin::Gone | Begin::GateClosed => return Made::Not,
-    };
-    match make_textures(d3d, generation, &user, width, height) {
-        Some((set, names)) => Made::Set(set, names),
-        None => Made::Failed,
-    }
-}
-
 /// The textures of a set, generation `generation`, for `user` alone.
 fn make_textures(
     d3d: &Direct3D,
     generation: u32,
     user: &Sid,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
 ) -> Option<(Set, [[u16; TEXTURE_NAME_MAX]; TEXTURE_RING])> {
     let security = Security::for_user(user)?;
     let desc = D3D11_TEXTURE2D_DESC {
@@ -637,8 +597,6 @@ fn make_textures(
     Some((
         Set {
             generation,
-            width,
-            height,
             textures,
             ring: Ring::default(),
             number: 0,

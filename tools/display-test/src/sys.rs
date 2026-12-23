@@ -301,14 +301,22 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     pub fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
-    pub fn DuplicateTokenEx(
-        existing: HANDLE,
-        access: u32,
-        attributes: *mut c_void,
-        level: i32,
-        kind: i32,
-        token: *mut HANDLE,
+    pub fn SaferCreateLevel(
+        scope: u32,
+        level: u32,
+        flags: u32,
+        handle: *mut HANDLE,
+        reserved: *mut c_void,
     ) -> BOOL;
+    pub fn SaferComputeTokenFromLevel(
+        level: HANDLE,
+        existing: HANDLE,
+        token: *mut HANDLE,
+        flags: u32,
+        reserved: *mut c_void,
+    ) -> BOOL;
+    pub fn SaferCloseLevel(level: HANDLE) -> BOOL;
+    pub fn CheckTokenMembership(token: HANDLE, sid: *mut c_void, member: *mut BOOL) -> BOOL;
     pub fn SetTokenInformation(
         token: HANDLE,
         class: i32,
@@ -332,10 +340,12 @@ unsafe extern "system" {
 
 /// `TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT`.
 pub const TOKEN_FOR_CHILD: u32 = 0x1 | 0x2 | 0x8 | 0x80;
-/// `SecurityImpersonation`.
-pub const SECURITY_IMPERSONATION: i32 = 2;
-/// `TokenPrimary`.
-pub const TOKEN_PRIMARY: i32 = 1;
+pub const SAFER_SCOPEID_USER: u32 = 2;
+/// A user without administrator rights.
+pub const SAFER_LEVELID_NORMALUSER: u32 = 0x20000;
+pub const SAFER_LEVEL_OPEN: u32 = 1;
+/// The Administrators group, `S-1-5-32-544`.
+pub const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
 /// `TokenIntegrityLevel`.
 pub const TOKEN_INTEGRITY_LEVEL: i32 = 25;
 pub const SE_GROUP_INTEGRITY: u32 = 0x20;

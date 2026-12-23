@@ -692,7 +692,9 @@ apply; ARCHITECTURE.md, "Security", says how the code keeps them.
   a frame into a texture or makes textures, and before every `Frame`, `Cursor` and
   `Textures` event: when the handle's session is no longer the console session, it
   writes no more frames into the textures it shared (a process of the old session may
-  still have them open), sends no more of those events, removes the handle's monitors
+  still have them open), overwrites a frame it was copying at that moment as far as the
+  GPU allows (the keyed mutex does not stop every reader; ARCHITECTURE.md, section 5,
+  has the limits), sends no more of those events, removes the handle's monitors
   and sends `Gone` with `GONE_SESSION`. The program also removes its monitors itself when its
   session leaves the console and adds them back on return; the driver's check holds even
   when a program does not. To check on a real PC: identification gives the token's user

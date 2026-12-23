@@ -37,6 +37,9 @@ speaks (INTERFACE.md).
   full, on a handle of minor 1 or newer.
 - Prostir Display checks the session gate again before it releases a written texture,
   and a closed gate no longer stops a swap chain's frames for good (#12).
+- Prostir Display overwrites a frame it was copying when the session gate closed: a
+  program that reads the texture without its keyed mutex (through D3D12) could still get
+  it (#14).
 - Prostir Display refuses an open with a name after the interface's path (#9).
 - Prostir Display and `prostir-display-test` call D3D11 and DXGI through the typed COM
   interfaces of Microsoft's `windows` crate, not through hand-written vtable slots
