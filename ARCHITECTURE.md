@@ -53,7 +53,7 @@ the drivers share with the program.
 |---|---|---|---|
 | `prostir-driver-interface` | `interface/` | The control interface: GUIDs, IOCTL codes, structures, constants, encoding and decoding by the append rule. `no_std`, no `unsafe`; the program compiles it too. | Know about IddCx, WDF, threads or the program. |
 | `prostir-display-edid` | `drivers/display/edid/` | The EDID of one monitor from its serial, name and mode. `no_std`, no `unsafe`. | Allocate, or know about IddCx. |
-| `prostir-display-core` | `drivers/display/core/` | The driver's rules without Windows: the monitor table, handle ownership, request validation, the session gate, the event space and its merging, the choice of texture and key, `ConnectorIndex`. Everything Windows does reaches it through a trait (`Idd`), which tests fake. | Call Windows, or be `unsafe`. |
+| `prostir-display-core` | `drivers/display/core/` | The driver's rules without Windows: the monitor table, handle ownership, request validation, the session gate, the event space and its merging, the choice of texture and key, when a set of textures is made and dropped, `ConnectorIndex`. Everything Windows does reaches it through a trait (`Idd`), which tests fake. | Call Windows, or be `unsafe`. |
 | `prostir-display` | `drivers/display/` | The `cdylib`: `DriverEntry`, the WDF device, the IddCx bindings (`build.rs`, `src/iddcx.rs`), the callbacks (`src/callbacks.rs`), the IOCTL dispatch (`src/ioctl.rs`), the frame threads and D3D11 (through the `windows` crate, section 5). It implements `Idd` over IddCx. | Hold rules that could live in `core`. |
 
 ### Who owns which state
@@ -223,13 +223,40 @@ The frame thread of a monitor:
    one; none means the frame is dropped), checking `AcquireSync`'s code against `S_OK`
    itself, since `WAIT_TIMEOUT` and `WAIT_ABANDONED` are success codes, and copies the
    surface into it on the GPU. It checks the gate again before it releases the texture
-   with the frame's number as the key. When the gate is closed at either check, the
-   thread closes the textures, a copied texture still acquired, so a process of the
-   session that left sees it abandoned and never gets that frame; the session work item
-   is queued, and if the gate opens again the next frame makes a new set. A closed gate
+   with the frame's number as the key. When the gate is closed at the second check, it
+   overwrites the copied texture (below) and does not release it. When it is closed at
+   either check, the thread closes the textures; the session work item is queued, and if
+   the gate opens again the next frame makes a new set. A closed gate
    when a set is to be made is not a failure: the swap chain goes on. Then it calls
    `IddCxSwapChainFinishedProcessingFrame` without waiting for the GPU.
 5. Checks the session gate and posts a `Frame` event.
+
+**A frame copied as the gate closes.** The keyed mutex alone does not keep that frame
+from a process of the session that left, which may still have the texture open. Seen on
+a real PC with an NVIDIA GPU (#14), with a driver built to close the gate at the second
+check:
+
+- D3D11 asks the mutex. A copy from a texture that is not acquired gives zeros, and
+  after `WAIT_ABANDONED` it did not give the frame either.
+- D3D12 does not. A process of the user that opens the texture's NT handle on a D3D12
+  device reads it whoever holds the mutex: it got the frame, also after the monitor was
+  removed.
+
+So the driver writes zeros over the texture (`src/wipe.rs`) while it still holds it, and
+waits for the GPU to finish, at most 100 ms, before it closes the set. The zeros are
+written as data, since a GPU may note a clear without changing the memory. After that the
+D3D12 reader found only zeros in that texture. What this does not promise:
+
+- Between the copy and the overwrite, a reader that skips the mutex and looks at the
+  right moment could still get the frame. It is a short time, and about 4600 reads in a
+  loop, over five closings, never hit it. Such a frame was taken from the swap chain
+  before the first check found the gate open, so it is the next user's only if their
+  desktop can reach a monitor before the console session changes (O12).
+- If the GPU takes longer than 100 ms, the set is closed with the overwrite still queued
+  behind the copy. If the device is removed, nothing can be overwritten; what a removed
+  device leaves in a shared texture is not checked.
+- The other two textures keep the frames they had, which were written with the gate open.
+- Other GPUs (AMD, Intel) are not checked.
 
 It never waits for the program: a swap chain that is not drained stalls the desktop. The
 program reads frames at its own pace, and only the newest counts.
@@ -287,7 +314,7 @@ a GitHub Windows runner (section 7); "PC" means only a real PC shows it.
 | **Prostir hangs** (reads no events) | Keeps draining, drops frames, merges events in the fixed space. Nothing grows. | Nothing. | Unit: the event space stays bounded under a flood. |
 | **The driver host crashes** | UMDF restarts it a limited number of times (To check: O6); every monitor is gone. | Its calls fail; it waits for the interface to come back (`CM_Register_Notification`), opens it, sends `VERSION` and `SET_RENDER_ADAPTER`, and adds its monitors one by one. If it does not come back, physical screens only, and it says why. | Runner: end the driver host with `taskkill`, see the interface return and a new `ADD` work. PC: the same while streaming. |
 | **Sleep, hibernation, Modern Standby** | Windows unassigns the swap chains; `EvtDeviceD0Exit`. On resume, if the adapter started again, the driver makes the open handles' monitors again with the same ids, serials and connector indexes, and sends `Arrived`, then `Textures` (To check: O7). A monitor it cannot make again gets `Gone` with `GONE_FAILED`. | Pauses the streams; on `Arrived` places the monitor again; on `Textures` opens them and starts with a keyframe. | Unit: an adapter stop and start keeps ids and serials and sends `Arrived` then `Textures`. PC only for the real thing. |
-| **Fast user switching** | The session gate: no frames, cursor or textures for a handle whose session left the console; its monitors removed with `Gone` and `GONE_SESSION`. `ADD` from a session that is not the console's is refused. | Removes its monitors when its session leaves the console, adds them back on return. | Unit: the gate with a fake session source, and no frame written or textures made once it closes. PC: switch users while streaming (O12). |
+| **Fast user switching** | The session gate: no frames, cursor or textures for a handle whose session left the console; its monitors removed with `Gone` and `GONE_SESSION`. `ADD` from a session that is not the console's is refused. | Removes its monitors when its session leaves the console, adds them back on return. | Unit: the gate with a fake session source, no frame written or textures made once it closes, and a frame copied as it closes overwritten before its set is dropped, each time. Runner and PC: what readers find in a texture overwritten so (section 5). PC: switch users while streaming (O12). |
 | **GPU reset or GPU driver update** | The device is lost: the frame thread stops on the first device error or `WAIT_ABANDONED`, Windows unassigns and assigns a new swap chain (To check: O13), and the driver makes new textures with a new generation, maybe on a new LUID. | Opens the new textures, restarts the encoder with a keyframe. | PC: `dxcap -forcetdr`; runner if the basic render adapter allows it. |
 | **The GPU changes on a laptop with two GPUs** | `SET_RENDER_ADAPTER` calls `IddCxAdapterSetRenderAdapter`; Windows moves the swap chains (To check: O14). The next `Textures` names the GPU they are on, even if Windows chose another. | Opens the textures on a D3D11 device of that GPU. | Unit: the preference is kept and applied. PC: a laptop with two GPUs. |
 | **Textures cannot be made** (out of memory, a GPU without shared NT handles) | The frame thread keeps draining the swap chain without copying, sends no `Textures` and no `Frame`, and tries again at the next swap chain. | With no `Textures` 2 s after placing a monitor, it uses Desktop Duplication for that monitor. | Not yet: it needs a GPU without shared NT handles, or a way to make the creation fail. |
@@ -334,8 +361,11 @@ ending its process, with CCD checked; `WAIT_EVENT` (its limit, calls sent from a
 that then ends, cancellation when the handle closes); a frame drawn on a monitor and
 read from the shared textures by name, and a held texture that gets no frame (seen on
 `windows-latest`, #4); a texture opened by name from a Medium integrity process of the
-user, and refused to one at Low integrity; output buffers over the limits of `WAIT_EVENT` and
-`CURSOR_SHAPE`; an open with a name after the interface's path, refused (#9); a cursor move that arrives with its shape and brings no frame,
+user without administrator rights, and refused to one at Low integrity; a texture
+overwritten by the driver's own code (`src/wipe.rs`, which the test compiles too) and
+closed while held, read through D3D12 without the mutex and through D3D11 after
+`WAIT_ABANDONED`; output buffers over the limits of `WAIT_EVENT` and
+`CURSOR_SHAPE`; an open with a name after the interface's path (`\extra`, a lone `\`, `:x`), refused (#9); a cursor move that arrives with its shape and brings no frame,
 only where Windows shows a cursor: on the runner it shows none. Still to add: end the driver host
 and check that the interface returns; open from a low integrity process, an
 AppContainer and a restricted token (INTERFACE.md, section 11); ARM64.
@@ -485,7 +515,8 @@ depends on it is merged.
     `TokenSessionId` on every call. Seen on a real PC (#3): yes, for a desktop user's
     process; the session gate lets its `ADD` and `UPDATE_MODE` through.
 12. The session gate: whether `WTSGetActiveConsoleSessionId()` changes before the next
-    user's desktop reaches the monitors on a switch.
+    user's desktop reaches the monitors on a switch. A frame copied as the gate closes is
+    overwritten (section 5, seen with a gate closed on purpose, not with a real switch).
 13. A GPU reset: the order in which the swap chain fails and Windows assigns a new one.
 14. Whether `IddCxAdapterSetRenderAdapter` moves existing swap chains at once, and
     whether a zero LUID removes the preference.
