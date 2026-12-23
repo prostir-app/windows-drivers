@@ -153,8 +153,8 @@ impl Raw {
         })
     }
 
-    /// The pixel at the middle of the texture, B, G, R, A, whoever holds its mutex.
-    pub(super) fn middle(&mut self, t: &RawTexture) -> Result<[u8; 4], String> {
+    /// Every pixel of the texture, B, G, R, A, row by row, whoever holds its mutex.
+    pub(super) fn pixels(&mut self, t: &RawTexture) -> Result<Vec<[u8; 4]>, String> {
         // SAFETY: the last list made with this allocator has run (waited for below).
         unsafe { self.allocator.Reset() }.map_err(code("allocator"))?;
         // SAFETY: the list is closed, and its allocator was just reset.
@@ -203,23 +203,24 @@ impl Raw {
             }
             std::thread::yield_now();
         }
-        let f = &t.footprint;
-        let at = f.Offset as usize
-            + (f.Footprint.Height / 2) as usize * f.Footprint.RowPitch as usize
-            + (f.Footprint.Width / 2) as usize * 4;
         let mut data = core::ptr::null_mut();
         // SAFETY: a readback buffer the GPU is done with; `data` lives through the call.
         unsafe { t.back.Map(0, None, Some(&raw mut data)) }.map_err(code("Map"))?;
         if data.is_null() {
             return Err("Map: null".to_string());
         }
-        let mut pixel = [0u8; 4];
-        // SAFETY: the middle of the footprint is inside the buffer made for it.
-        let from = unsafe { data.cast::<u8>().add(at) };
-        // SAFETY: four mapped bytes, and a place of four of our own.
-        unsafe { core::ptr::copy_nonoverlapping(from, pixel.as_mut_ptr(), 4) };
+        let f = &t.footprint;
+        let (width, height) = (f.Footprint.Width as usize, f.Footprint.Height as usize);
+        let mut pixels = vec![[0u8; 4]; width * height];
+        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+            let at = f.Offset as usize + y * f.Footprint.RowPitch as usize;
+            // SAFETY: row `y` of the footprint is inside the buffer made for it.
+            let from = unsafe { data.cast::<u8>().add(at) };
+            // SAFETY: `width` mapped pixels of 4 bytes, and a row of our own of that size.
+            unsafe { core::ptr::copy_nonoverlapping(from, row.as_mut_ptr().cast(), width * 4) };
+        }
         // SAFETY: mapped above, unmapped once.
         unsafe { t.back.Unmap(0, None) };
-        Ok(pixel)
+        Ok(pixels)
     }
 }

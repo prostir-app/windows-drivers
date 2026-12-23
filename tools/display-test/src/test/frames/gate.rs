@@ -19,23 +19,53 @@ use super::*;
 mod wipe;
 
 const WIDTH: u32 = 1280;
+/// Not a multiple of the 64 rows the overwrite writes at a time, so that its last, shorter
+/// strip is checked too.
 const HEIGHT: u32 = 720;
+const PIXELS: usize = (WIDTH * HEIGHT) as usize;
 /// The frame's colour, B, G, R, A.
 const FRAME: [u8; 4] = [20, 250, 10, 255];
 /// `AcquireSync`'s `WAIT_ABANDONED` and `WAIT_TIMEOUT`.
 const ABANDONED: i32 = 0x80;
 const TIMEOUT: i32 = 0x102;
 
-/// The middle pixel, as readers that keep none of the rules see it.
+/// How many pixels of a whole texture are the frame's, and how many are zeros.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    frame: usize,
+    zero: usize,
+}
+
+impl Seen {
+    fn of(pixels: &[[u8; 4]]) -> Self {
+        let count = |color| pixels.iter().filter(|&&p| p == color).count();
+        Self {
+            frame: count(FRAME),
+            zero: count([0; 4]),
+        }
+    }
+}
+
+/// The whole frame, and nothing of it.
+const ALL: Seen = Seen {
+    frame: PIXELS,
+    zero: 0,
+};
+const NOTHING: Seen = Seen {
+    frame: 0,
+    zero: PIXELS,
+};
+
+/// What readers that keep none of the rules see.
 #[derive(Debug)]
 struct Left {
     /// D3D12, which does not ask the keyed mutex, while the writer still holds it.
-    held: [u8; 4],
+    held: Seen,
     /// The same after the writer's device is gone.
-    gone: [u8; 4],
+    gone: Seen,
     /// `AcquireSync`'s code on D3D11 then,
     code: i32,
-    /// and what D3D11 reads, whatever the code.
+    /// and the middle pixel D3D11 reads, whatever the code.
     acquired: [u8; 4],
 }
 
@@ -58,7 +88,7 @@ fn left(luid: Luid, wiped: bool) -> Result<Left, String> {
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
-    let pixels = FRAME.repeat((WIDTH * HEIGHT) as usize);
+    let pixels = FRAME.repeat(PIXELS);
     let data = D3D11_SUBRESOURCE_DATA {
         pSysMem: pixels.as_ptr().cast(),
         SysMemPitch: WIDTH * 4,
@@ -103,7 +133,7 @@ fn left(luid: Luid, wiped: bool) -> Result<Left, String> {
         // Reading it back waits for the copy.
         writer.middle(&written)?;
     }
-    let held = raw.middle(&raw_texture)?;
+    let held = Seen::of(&raw.pixels(&raw_texture)?);
     drop((written, frame, writer));
     let mut acquired = TIMEOUT;
     settle(|| {
@@ -112,7 +142,7 @@ fn left(luid: Luid, wiped: bool) -> Result<Left, String> {
     });
     Ok(Left {
         held,
-        gone: raw.middle(&raw_texture)?,
+        gone: Seen::of(&raw.pixels(&raw_texture)?),
         code: acquired,
         acquired: reader.middle(&opened)?,
     })
@@ -150,7 +180,7 @@ pub(super) fn closed_mid_copy(r: &mut Report, luid: Luid) {
         "gate, control: a reader that skips the keyed mutex sees a frame left in a texture",
         control
             .as_ref()
-            .is_ok_and(|l| l.held == FRAME && l.gone == FRAME),
+            .is_ok_and(|l| l.held == ALL && l.gone == ALL),
         format!("{control:?}"),
     );
     let wiped = left(luid, true);
@@ -158,9 +188,12 @@ pub(super) fn closed_mid_copy(r: &mut Report, luid: Luid) {
         "gate: overwritten, a reader that skips the keyed mutex finds nothing",
         wiped
             .as_ref()
-            .is_ok_and(|l| l.held == [0; 4] && l.gone == [0; 4]),
+            .is_ok_and(|l| l.held == NOTHING && l.gone == NOTHING),
         format!("{wiped:?}"),
     );
+    // This one does not prove the overwrite: D3D11 gives no frame after WAIT_ABANDONED
+    // without it either, as the control's values show. It records that D3D11 behaves so;
+    // the check above, through D3D12, is the proof.
     r.check(
         "gate: overwritten, a reader that ignores WAIT_ABANDONED finds nothing",
         wiped
