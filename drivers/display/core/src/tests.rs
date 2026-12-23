@@ -1,5 +1,6 @@
 //! The rules behind a fake [`Idd`].
 
+use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -2075,43 +2076,61 @@ fn a_call_the_queue_does_not_take_back_is_cancelled() {
 }
 
 /// Fake textures for `write_frame`, keyed mutexes that hold their last key; `busy`
-/// ones the program holds. `during_copy` runs while a frame is copied.
+/// ones the program holds, `held` ones the frame thread. `during_copy` runs while a
+/// frame is copied. Like a real keyed mutex, it is wrong to acquire a texture already
+/// held, and to copy into, wipe or release one that is not.
 #[derive(Default)]
 struct FakeSlots<'a> {
     keys: [u64; TEXTURE_RING],
     busy: [bool; TEXTURE_RING],
+    held: [bool; TEXTURE_RING],
+    /// Which textures have a frame's pixels in them.
+    frame: [bool; TEXTURE_RING],
     lost: bool,
     refuse_release: bool,
     acquired: Vec<(usize, u64)>,
     copied: Vec<usize>,
+    wiped: Vec<usize>,
     released: Vec<(usize, u64)>,
     during_copy: Option<Box<dyn FnMut() + 'a>>,
 }
 
 impl Slots for FakeSlots<'_> {
     fn acquire(&mut self, slot: usize, key: u64) -> Acquired {
+        assert!(!self.held[slot], "texture {slot} acquired twice");
         self.acquired.push((slot, key));
         if self.lost {
             Acquired::Lost
         } else if self.busy[slot] || self.keys[slot] != key {
             Acquired::Busy
         } else {
+            self.held[slot] = true;
             Acquired::Taken
         }
     }
 
     fn copy(&mut self, slot: usize) {
+        assert!(self.held[slot], "texture {slot} written while not held");
         self.copied.push(slot);
+        self.frame[slot] = true;
         if let Some(f) = self.during_copy.as_mut() {
             f();
         }
     }
 
+    fn wipe(&mut self, slot: usize) {
+        assert!(self.held[slot], "texture {slot} wiped while not held");
+        self.wiped.push(slot);
+        self.frame[slot] = false;
+    }
+
     fn release(&mut self, slot: usize, key: u64) -> bool {
+        assert!(self.held[slot], "texture {slot} released while not held");
         self.released.push((slot, key));
         if self.refuse_release {
             return false;
         }
+        self.held[slot] = false;
         self.keys[slot] = key;
         true
     }
@@ -2135,6 +2154,8 @@ fn frames_go_round_the_ring_with_counting_keys() {
         ]
     );
     assert_eq!(slots.released, [(0, 1), (1, 2), (2, 3)]);
+    assert_eq!(slots.held, [false; TEXTURE_RING]);
+    assert!(slots.wiped.is_empty());
     // The program holds every texture: the frame is dropped, nothing is copied.
     slots.busy = [true; TEXTURE_RING];
     assert_eq!(
@@ -2150,7 +2171,11 @@ fn frames_go_round_the_ring_with_counting_keys() {
         d.write_frame(id, &mut ring, &mut number, &mut slots),
         Written::Lost
     );
-    slots.lost = true;
+    // The release that failed left its texture held; the next set has its own.
+    let mut slots = FakeSlots {
+        lost: true,
+        ..FakeSlots::default()
+    };
     assert_eq!(
         d.write_frame(id, &mut ring, &mut number, &mut slots),
         Written::Lost
@@ -2170,9 +2195,13 @@ fn a_frame_copied_while_the_gate_closes_is_never_released() {
         d.write_frame(id, &mut ring, &mut number, &mut slots),
         Written::GateClosed
     );
-    // Copied, but not released: no key a program could acquire it with.
+    // Copied, but not released: no key a program could acquire it with. A reader that
+    // does not ask the keyed mutex finds no frame either: it is overwritten, once.
     assert_eq!(slots.copied, [0]);
     assert!(slots.released.is_empty());
+    assert_eq!(slots.held, [true, false, false]);
+    assert_eq!(slots.wiped, [0]);
+    assert_eq!(slots.frame, [false; TEXTURE_RING]);
     assert_eq!(number, 0);
     assert_eq!(ring.tries()[0], Try { slot: 0, key: 0 });
     assert_eq!(ring.tries().len(), TEXTURE_RING);
@@ -2184,6 +2213,153 @@ fn a_frame_copied_while_the_gate_closes_is_never_released() {
         Written::GateClosed
     );
     assert!(slots.acquired.is_empty());
+    assert_eq!(slots.wiped, [0]);
+}
+
+/// A set for `Current`: fake textures, their ring, and a log of what became of it.
+struct FakeSet<'a> {
+    generation: u32,
+    ring: Ring,
+    number: u64,
+    slots: FakeSlots<'a>,
+    log: &'a RefCell<Vec<String>>,
+}
+
+impl Drop for FakeSet<'_> {
+    fn drop(&mut self) {
+        let frames = self.slots.frame.iter().filter(|&&f| f).count();
+        let held = self.slots.held.iter().filter(|&&h| h).count();
+        self.log.borrow_mut().push(format!(
+            "drop {}: {held} held, {frames} with a frame",
+            self.generation
+        ));
+    }
+}
+
+/// One frame through `Current`; the console leaves during the copy if `leaves`.
+fn one_frame<'a>(
+    d: &'a Driver<Fake>,
+    current: &mut Current<FakeSet<'a>>,
+    log: &'a RefCell<Vec<String>>,
+    id: u32,
+    size: (u32, u32),
+    leaves: bool,
+) -> Written {
+    current.frame(
+        d,
+        id,
+        size,
+        |generation, user| {
+            assert_eq!(*user, ME.user);
+            log.borrow_mut().push(format!("make {generation}"));
+            Some(FakeSet {
+                generation,
+                ring: Ring::default(),
+                number: 0,
+                slots: FakeSlots::default(),
+                log,
+            })
+        },
+        |set| {
+            if leaves {
+                set.slots.during_copy =
+                    Some(Box::new(|| *d.idd().console.lock().unwrap() = Some(2)));
+            }
+            d.write_frame(id, &mut set.ring, &mut set.number, &mut set.slots)
+        },
+    )
+}
+
+#[test]
+fn a_gate_that_closes_twice_drops_each_set_wiped_and_a_new_one_is_made() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let log = RefCell::default();
+    let mut current = Current::default();
+    let size = (1280, 720);
+    let console = |session| *d.idd().console.lock().unwrap() = Some(session);
+    for generation in [1, 2] {
+        assert_eq!(
+            one_frame(&d, &mut current, &log, id, size, false),
+            Written::Into { slot: 0, number: 1 }
+        );
+        assert_eq!(current.set().map(|s| s.generation), Some(generation));
+        // The console leaves while the second frame is copied: the set goes, its copied
+        // texture still held and with no pixel of that frame; the first frame stays.
+        assert_eq!(
+            one_frame(&d, &mut current, &log, id, size, true),
+            Written::GateClosed
+        );
+        assert!(current.set().is_none());
+        // While the gate is closed no set is made, and that is no failure.
+        assert_eq!(
+            one_frame(&d, &mut current, &log, id, size, false),
+            Written::Dropped
+        );
+        assert!(current.set().is_none());
+        console(1);
+    }
+    assert_eq!(
+        *log.borrow(),
+        [
+            "make 1",
+            "drop 1: 1 held, 1 with a frame",
+            "make 2",
+            "drop 2: 1 held, 1 with a frame",
+        ]
+    );
+}
+
+#[test]
+fn a_gate_closed_before_the_copy_drops_the_set_with_nothing_held() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let log = RefCell::default();
+    let mut current = Current::default();
+    one_frame(&d, &mut current, &log, id, (1280, 720), false);
+    *d.idd().console.lock().unwrap() = Some(2);
+    assert_eq!(
+        one_frame(&d, &mut current, &log, id, (1280, 720), false),
+        Written::GateClosed
+    );
+    assert_eq!(*log.borrow(), ["make 1", "drop 1: 0 held, 1 with a frame"]);
+}
+
+#[test]
+fn a_frame_of_another_size_drops_the_old_set_before_the_new_one_is_made() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let log = RefCell::default();
+    let mut current = Current::default();
+    one_frame(&d, &mut current, &log, id, (1280, 720), false);
+    one_frame(&d, &mut current, &log, id, (1280, 720), false);
+    one_frame(&d, &mut current, &log, id, (720, 1280), false);
+    assert_eq!(
+        *log.borrow(),
+        ["make 1", "drop 1: 0 held, 2 with a frame", "make 2"]
+    );
+}
+
+#[test]
+fn textures_that_cannot_be_made_are_not_tried_again() {
+    let d = driver();
+    let id = d.add(A, Some(&ME), &add(1)).unwrap().monitor;
+    let mut current = Current::<()>::default();
+    let mut tries = 0;
+    for size in [(1280, 720), (1280, 720), (1920, 1080)] {
+        let written = current.frame(
+            &d,
+            id,
+            size,
+            |_, _| {
+                tries += 1;
+                None
+            },
+            |()| panic!("no set to write into"),
+        );
+        assert_eq!(written, Written::Dropped);
+    }
+    assert_eq!(tries, 1);
 }
 
 #[test]
