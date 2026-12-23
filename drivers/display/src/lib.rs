@@ -27,6 +27,7 @@ mod entry;
 mod frames;
 mod iddcx;
 mod ioctl;
+mod wipe;
 
 /// The driver's own version, from the workspace's: major, minor, patch.
 pub(crate) const DRIVER_VERSION: [u16; 3] = [
