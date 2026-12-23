@@ -25,6 +25,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, PCWSTR};
 
+mod gate;
+mod raw;
+
 use super::{Device, Report, encode, info, request, settle, target};
 use crate::sys::*;
 
@@ -99,17 +102,7 @@ impl D3d {
             )
         }
         .map_err(|e| format!("OpenSharedResourceByName: {}", code(&e)))?;
-        let mutex = texture
-            .cast::<IDXGIKeyedMutex>()
-            .map_err(|_| "no keyed mutex")?;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: the texture is live; `desc` lives through the call.
-        unsafe { texture.GetDesc(&raw mut desc) };
-        Ok(Shared {
-            texture,
-            mutex,
-            desc,
-        })
+        Shared::new(texture)
     }
 
     /// The pixel at the middle of a texture: B, G, R, A. The texture must be acquired.
@@ -175,6 +168,20 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(texture: ID3D11Texture2D) -> Result<Self, String> {
+        let mutex = texture
+            .cast::<IDXGIKeyedMutex>()
+            .map_err(|_| "no keyed mutex")?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the texture is live; `desc` lives through the call.
+        unsafe { texture.GetDesc(&raw mut desc) };
+        Ok(Self {
+            texture,
+            mutex,
+            desc,
+        })
+    }
+
     /// `AcquireSync` with a timeout of 0; its code, compared with `S_OK` by the caller.
     /// Called through its named vtable entry: the crate's method gives `Result<()>`, in
     /// which the success code `WAIT_TIMEOUT` looks like `S_OK`.
@@ -627,12 +634,15 @@ pub(super) fn frames_and_cursor(r: &mut Report, path: &str) -> Result<(), String
         return Ok(());
     }
 
-    // The mandatory label: a Medium integrity process of the user opens a texture by
-    // name; a Low integrity one cannot, not even for reading.
+    gate::closed_mid_copy(r, adapter_luid);
+
+    // The mandatory label: a Medium integrity process of the user, without administrator
+    // rights even where this test has them, opens a texture by name; a Low integrity one
+    // cannot, not even for reading.
     let name = super::from_wide(&names[0]);
     let medium = open_in_child(MEDIUM_LABEL, adapter_luid, &name);
     r.check(
-        "a texture opens by name in a Medium integrity process of the user",
+        "a texture opens by name in a Medium integrity process of the user, no administrator",
         medium == Ok(OPENED),
         format!("{medium:?}"),
     );
@@ -879,6 +889,8 @@ const OPENED: u32 = 0;
 const DENIED: u32 = 0xC000_0022;
 /// No D3D11 device, or bad arguments.
 const NO_DEVICE: u32 = 5;
+/// The process has administrator rights, so what it can open proves nothing.
+const ADMINISTRATOR: u32 = 6;
 
 /// `prostir-display-test open-texture LOW HIGH NAME`: opens the texture `NAME` by name
 /// for reading (the kernel's access check, `D3DKMTOpenNtHandleFromName`), then on the
@@ -886,7 +898,9 @@ const NO_DEVICE: u32 = 5;
 /// went.
 pub fn open_texture(low: &str, high: &str, name: &str) -> std::process::ExitCode {
     let status = open_by_name(name);
-    let code = if status != 0 {
+    let code = if administrator() {
+        ADMINISTRATOR
+    } else if status != 0 {
         status
     } else {
         match (low.parse(), high.parse()) {
@@ -909,6 +923,23 @@ pub fn open_texture(low: &str, high: &str, name: &str) -> std::process::ExitCode
         reason = "a status as the exit code, read back as a u32"
     )]
     std::process::exit(code as i32)
+}
+
+/// Whether this process has the Administrators group enabled; `true` if Windows does not
+/// say.
+fn administrator() -> bool {
+    let mut group = ADMINISTRATORS;
+    let mut member = 1;
+    // SAFETY: no token (this process's own is asked); the SID and `member` live through
+    // the call.
+    let asked = unsafe {
+        CheckTokenMembership(
+            core::ptr::null_mut(),
+            group.as_mut_ptr().cast(),
+            &mut member,
+        )
+    };
+    asked == 0 || member != 0
 }
 
 /// Opens a texture's NT handle by its `Global\` name for reading only, and closes it;
@@ -953,8 +984,9 @@ fn open_by_name(name: &str) -> u32 {
 
 /// Runs `open-texture` in a child process of the same user, at the integrity level of
 /// the mandatory label `level` (`MEDIUM_LABEL` or `LOW_LABEL`); its exit code. Medium is
-/// set even where the test runs higher (elevated, as on the runner), so that the
-/// control child shows what a Medium process gets.
+/// set, and the Administrators group taken away, even where the test runs elevated (as
+/// on the runner), so that the control child shows what a plain process of the user
+/// gets.
 fn open_in_child(level: [u8; 12], luid: Luid, name: &str) -> Result<u32, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let args = [
@@ -1042,7 +1074,7 @@ impl Drop for Owned {
     }
 }
 
-/// A primary token of this process's user.
+/// A primary token of this process's user, without administrator rights.
 struct Token(HANDLE);
 
 impl Drop for Token {
@@ -1053,32 +1085,44 @@ impl Drop for Token {
 }
 
 impl Token {
-    /// A copy of this process's token at the integrity level of label `level`, which
-    /// is not above this process's own.
-    fn at(level: [u8; 12]) -> Result<Self, String> {
+    /// This process's token as a normal user's (the Administrators group only denies), at
+    /// the integrity level of `label`, which is not above this process's own. Windows'
+    /// Safer API makes it: a child of an elevated process, given a token with that group
+    /// merely disabled by `CreateRestrictedToken`, did not start.
+    fn at(label: [u8; 12]) -> Result<Self, String> {
         let mut own = core::ptr::null_mut();
         // SAFETY: this process's pseudo handle; `own` lives through the call.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_FOR_CHILD, &mut own) } == 0 {
             return Err("OpenProcessToken failed".to_string());
         }
         let own = Owned(own);
-        let mut copy = core::ptr::null_mut();
-        // SAFETY: an open token with TOKEN_DUPLICATE; `copy` lives through the call.
-        let duplicated = unsafe {
-            DuplicateTokenEx(
-                own.0,
-                TOKEN_FOR_CHILD,
+        let mut level = core::ptr::null_mut();
+        // SAFETY: Windows' own level of a normal user; `level` lives through the call.
+        let opened = unsafe {
+            SaferCreateLevel(
+                SAFER_SCOPEID_USER,
+                SAFER_LEVELID_NORMALUSER,
+                SAFER_LEVEL_OPEN,
+                &mut level,
                 core::ptr::null_mut(),
-                SECURITY_IMPERSONATION,
-                TOKEN_PRIMARY,
-                &mut copy,
             )
         };
-        if duplicated == 0 {
-            return Err("DuplicateTokenEx failed".to_string());
+        if opened == 0 {
+            return Err("SaferCreateLevel failed".to_string());
+        }
+        let mut copy = core::ptr::null_mut();
+        // SAFETY: the level just opened, an open primary token with TOKEN_DUPLICATE, and
+        // `copy`, which lives through the call.
+        let filtered = unsafe {
+            SaferComputeTokenFromLevel(level, own.0, &mut copy, 0, core::ptr::null_mut())
+        };
+        // SAFETY: the level opened above, closed once.
+        unsafe { SaferCloseLevel(level) };
+        if filtered == 0 {
+            return Err("SaferComputeTokenFromLevel failed".to_string());
         }
         let token = Self(copy);
-        let mut sid = level;
+        let mut sid = label;
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: sid.as_mut_ptr().cast(),
